@@ -531,3 +531,148 @@ def test_load_points_without_items_gives_the_same_raw_and_cat(tmp_path):
             types=["item_contrast"],
             with_items=False,
         )
+
+
+def test_projection_removal_is_orthogonal_to_the_centred_baseline():
+    from typicality_linearity.global_probe_experiment import projection_removal
+
+    rng = np.random.default_rng(0)
+    raw = rng.normal(size=(30, 2, 5)) + 10.0
+    contrast = rng.normal(size=(30, 2, 5))
+    result = projection_removal(raw, contrast)
+    mu = raw.mean(axis=0, keepdims=True)
+    base = raw - contrast - mu
+    unit = base / np.linalg.norm(base, axis=-1, keepdims=True)
+    np.testing.assert_allclose((result * unit).sum(axis=-1), 0, atol=1e-10)
+    # The part orthogonal to the baseline does not change.
+    centred = raw - mu
+    np.testing.assert_allclose(
+        result, centred - (centred * unit).sum(axis=-1, keepdims=True) * unit
+    )
+
+
+def test_projection_removal_examples():
+    from typicality_linearity.global_probe_experiment import projection_removal
+
+    # μ = 0. Point 0: baseline along x, so x is removed. Point 1: baseline is
+    # zero after centring, so nothing is removed.
+    raw = np.array([[[2.0, 3.0]], [[-2.0, -3.0]]])
+    contrast = np.array([[[1.0, 3.0]], [[-2.0, -3.0]]])
+    result = projection_removal(raw, contrast)
+    np.testing.assert_allclose(result, [[[0.0, 3.0]], [[-2.0, -3.0]]])
+
+
+def test_removal_modes():
+    from typicality_linearity.global_probe_experiment import removal_modes
+
+    assert removal_modes(["raw", "cat_contrast"]) is None
+    modes = removal_modes(
+        ["raw", "cat_contrast", "nonce_contrast", "cat_projection", "nonce_projection"]
+    )
+    assert modes == {
+        "subtract": ["raw", "cat_contrast", "nonce_contrast"],
+        "project": ["raw", "cat_projection", "nonce_projection"],
+    }
+    # A projection type without its contrast type is added at the end.
+    assert removal_modes(["raw", "nonce_projection"]) == {
+        "subtract": ["raw"],
+        "project": ["raw", "nonce_projection"],
+    }
+
+
+def test_nonce_projection_needs_nonce_csv():
+    from typicality_linearity.global_probe_experiment import config_activation_types
+
+    with pytest.raises(ValueError):
+        config_activation_types({"activation_types": ["raw", "nonce_projection"]})
+    types = ["raw", "cat_projection"]
+    assert config_activation_types({"activation_types": types}) == types
+
+
+def test_run_with_projection_types(tmp_path, monkeypatch):
+    cat_path = tmp_path / "cat.csv"
+    item_path = tmp_path / "item.csv"
+    nonce_path = tmp_path / "nonce.csv"
+    write_csv(cat_path, cat_rows())
+    write_csv(item_path, item_rows())
+    write_csv(nonce_path, nonce_rows())
+    config = {
+        "experiment": "test-global-probes-projection",
+        "title": "Test",
+        "model": "fake",
+        "cat_contrast_csv": str(cat_path),
+        "item_contrast_csv": str(item_path),
+        "nonce_csv": str(nonce_path),
+        "activation_types": [
+            "raw",
+            "cat_contrast",
+            "nonce_contrast",
+            "cat_projection",
+            "nonce_projection",
+        ],
+        "prompt_columns": ["rosch_example", "rosch_neg"],
+        "layers": [1],
+        "position": "period",
+        "ambiguity": ["include"],
+        "n_groups": [3],
+        "metrics": ["spearman"],
+        "n_folds": 5,
+        "cv_aggregate": "fold_zscored",
+        "target": "rating_zscore",
+        "target_sign": -1,
+        "batch_size": 2,
+        "device": "cpu",
+        "dtype": "float32",
+        "prefix_token": None,
+        "seed": 0,
+        "activation_cache_dir": str(tmp_path / "cache"),
+        "output_dir": str(tmp_path / "out"),
+        "html_name": "page.html",
+        "copy_html_to": None,
+    }
+    monkeypatch.setattr(global_probe_experiment, "LazyModel", FakeModel)
+    run_dir = run(config, "config.yaml")
+
+    with np.load(run_dir / "matrices.npz") as data:
+        assert data["category_transfer"].shape == (1, 5, 1, 1, 1, 2, 2, 2)
+    with open(run_dir / "summary.csv") as f:
+        rows = list(csv.DictReader(f))
+    assert {r["activation_type"] for r in rows} == set(config["activation_types"])
+    page = (run_dir / "page.html").read_text()
+    assert "Nonce projection removal" in page
+    assert '"removalModes":{"subtract"' in page
+    assert "NaN" not in page
+
+
+def test_load_points_without_items_gives_cat_projection(tmp_path):
+    from typicality_linearity.global_probe_experiment import (
+        load_points,
+        projection_removal,
+    )
+
+    cat_path = tmp_path / "cat.csv"
+    write_csv(cat_path, cat_rows())
+    config = {
+        "experiment": "test-load-points-projection",
+        "model": "fake",
+        "cat_contrast_csv": str(cat_path),
+        "prompt_columns": ["rosch_example"],
+        "layers": [1, 2],
+        "position": "period",
+        "batch_size": 2,
+        "device": "cpu",
+        "dtype": "float32",
+        "prefix_token": None,
+        "activation_cache_dir": str(tmp_path / "cache"),
+    }
+    metadata = {"activation_sources": {}}
+    _, types_by_prompt = load_points(
+        config,
+        FakeModel(config, metadata),
+        metadata,
+        types=["raw", "cat_contrast", "cat_projection"],
+        with_items=False,
+    )
+    types = types_by_prompt["rosch_example"]
+    expected = projection_removal(types["raw"], types["cat_contrast"])
+    np.testing.assert_allclose(types["cat_projection"], expected, atol=1e-4)

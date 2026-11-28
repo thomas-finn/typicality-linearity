@@ -1,0 +1,60 @@
+experiment: steering-pole-01
+title: "Pole word steering along typicality directions: Qwen2.5-1.5B, layer 15"
+model: Qwen/Qwen2.5-1.5B
+# Items to steer: all Rosch items (core ambiguous items are marked on the page).
+prompts_csv: data/processed/rosch/rosch_prompts.csv
+categories: null
+max_rows: null
+# {category} with its determiner, {item} with "the" for count nouns and plurals.
+template: "As an example of {category}, {item} {be} fairly BLANK"
+positive_poles: [common, familiar, "true", typical, representative, ideal, standard, ordinary]
+negative_poles: [weird, strange, odd, poor, unusual, peculiar, rare, distinctive]
+
+# Direction source: cached activations of the 15 training prompts at the
+# period token (the same cache entries as the probe experiments).
+cat_contrast_csv: data/processed/rosch/rosch_mean_cat_contrast.csv
+# Necessary for load_points; the item contrast types are not used.
+item_contrast_csv: data/processed/rosch/rosch_mean_item_contrast.csv
+nonce_csv: data/processed/rosch/rosch_nonce.csv
+activation_types: [raw, cat_contrast, nonce_contrast]
+prompt_columns:
+  - rosch_example
+  - rosch_neg
+  - rosch_simple
+  - rosch_fav
+  - rosch_story_1
+  - rosch_story_2
+  - rosch_story_neg
+  - rosch_typ_frame_1
+  - rosch_typ_frame_2
+  - rosch_typ_frame_3
+  - rosch_hedge_1
+  - rosch_hedge_2
+  - rosch_hedge_3
+  - rosch_cat_first_1
+  - rosch_cat_first_2
+# Extraction settings (part of the activation cache key), the same as
+# experiments/activations/qwen2-5-1-5B.
+layers: [10, 15, 20, 25]
+position: period
+activation_cache_dir: outputs/activation_cache
+# Items removed from the direction training (not from steering).
+direction_ambiguity: exclude_core
+# Difference of means: most typical 1/3 minus least typical 1/3.
+n_groups: 3
+
+# Steering at hidden_states[layer], last token of the item.
+layer: 15
+# alpha: fraction of the residual stream norm at the steered token.
+steering_constants: [-1.0, -0.5, -0.2, -0.1, 0.0, 0.1, 0.2, 0.5, 1.0]
+n_random_directions: 3
+
+batch_size: 16
+device: auto
+dtype: float32
+prefix_token: "<|endoftext|>"
+seed: 0
+output_dir: outputs/steering/pole-01
+html_name: pole-01.html
+# A copy of the page goes here (in .gitignore). null: no copy.
+copy_html_to: experiments/steering/pole-01

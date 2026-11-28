@@ -12,7 +12,11 @@ item_contrast_csv: data/processed/rosch/rosch_mean_item_contrast.csv
 nonce_csv: data/processed/rosch/rosch_nonce.csv
 # nonce_contrast: a(i, c) - mean over nonce words of a(i, nonce), the same
 # prompt format.
-activation_types: [raw, cat_contrast, nonce_contrast]
+# cat_projection / nonce_projection (added 2026-11-25): remove only the
+# component along the baseline, centred: ã - (ã . b̂) b̂, ã = a(i, c) - μ,
+# b = baseline - μ, μ = mean raw activation over all points of the prompt.
+# The page has a "Baseline removal" selector for subtract / project out.
+activation_types: [raw, cat_contrast, nonce_contrast, cat_projection, nonce_projection]
 # The 15 training prompt formats.
 prompt_columns:
   - rosch_example

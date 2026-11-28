@@ -3,7 +3,9 @@ the logits of typical and atypical pole words?
 
 Prompts: one prompt for each Rosch item, made from the template. {category}
 is the category with its determiner ("a fruit", "clothing"), {item} is the item
-noun phrase (see item_noun_phrase), {be} is "is" or "are". BLANK is filled with
+noun phrase (see item_noun_phrase), {item_indefinite} is the item with "a" or
+"an" for count nouns ("a doll", "spinach", "pants"), {be} is "is" or "are".
+BLANK is filled with
 each pole word, for example
 
     As an example of a fruit, the apple is fairly typical
@@ -139,6 +141,7 @@ def make_context(template, category, item):
     filled = template.format(
         category=CATEGORY_FORMS[category].with_determiner,
         item=item_noun_phrase(phrase),
+        item_indefinite=phrase.with_determiner(),
         be=phrase.verb_be(),
     )
     context = filled.split(BLANK)[0][:-1]
@@ -182,6 +185,7 @@ def read_items(config):
                 "rating_zscore": float(row["rating_zscore"]),
                 "typicality": -float(row["rating_zscore"]),
                 "is_ambiguous_extended": row["is_ambiguous_extended"] == "True",
+                "is_ambiguous_core": row.get("is_ambiguous_core") == "True",
                 "context": context,
                 "item_text": item_text,
             }

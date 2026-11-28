@@ -1,0 +1,56 @@
+experiment: global-direction-probes-castro-qwen2-5-1-5B
+title: "Rosch global direction on the Castro evaluation prompts: Qwen2.5-1.5B, period token, raw activations"
+model: Qwen/Qwen2.5-1.5B
+# Training: the raw activations of the Rosch items (the target rows of the
+# category contrast file). No baselines.
+cat_contrast_csv: data/processed/rosch/rosch_mean_cat_contrast.csv
+# The 15 training prompt formats. The direction is the mean over these
+# prompts of the direction pooled over categories (page 3 of the pooled
+# probes experiment).
+prompt_columns:
+  - rosch_example
+  - rosch_neg
+  - rosch_simple
+  - rosch_fav
+  - rosch_story_1
+  - rosch_story_2
+  - rosch_story_neg
+  - rosch_typ_frame_1
+  - rosch_typ_frame_2
+  - rosch_typ_frame_3
+  - rosch_hedge_1
+  - rosch_hedge_2
+  - rosch_hedge_3
+  - rosch_cat_first_1
+  - rosch_cat_first_2
+over_categories_groups: per_category
+# Evaluation: the raw activations of the Castro prompts (never used for training).
+castro_eval_csv: data/processed/castro/castro_eval.csv
+castro_prompt_columns: [castro_eval_1, castro_eval_2, castro_eval_3]
+# Castro stat: sign. Typicality = sign x stat (higher is more typical).
+castro_stats:
+  total_all: 1
+  first_all: 1
+  rank_all: -1
+# Extraction settings (part of the activation cache key), the same as
+# experiments/activations/qwen2-5-1-5B.
+layers: [10, 15, 20, 25]
+position: period
+batch_size: 16
+device: auto
+dtype: float32
+prefix_token: "<|endoftext|>"
+activation_cache_dir: outputs/activation_cache
+# Ambiguous Rosch items removed from training. The Castro items are all kept.
+ambiguity: [include, exclude_core, exclude_extended]
+n_groups: [2, 3, 4]
+# Computed in each Castro category, then averaged over the categories.
+metrics: [spearman, pearson]
+# Rosch typicality = target_sign x target. A low rating is typical.
+target: rating_zscore
+target_sign: -1
+seed: 0
+output_dir: outputs/probes/global-direction/over-categories-prompts/qwen2-5-1-5B-castro
+html_name: qwen2-5-1-5B-castro.html
+# A copy of the page goes here (in .gitignore). null: no copy.
+copy_html_to: experiments/probes/over-categories-prompts

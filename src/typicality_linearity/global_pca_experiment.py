@@ -83,6 +83,8 @@ ACTIVATION_LABELS = {
     "item_contrast": "Mean item contrast",
     "both_contrasts": "Both contrasts",
     "nonce_contrast": "Nonce contrast",
+    "cat_projection": "Mean category projection removal",
+    "nonce_projection": "Nonce projection removal",
 }
 
 ACTIVATION_FORMULAS = {
@@ -91,6 +93,8 @@ ACTIVATION_FORMULAS = {
     "item_contrast": "a(i, c) − E_i′[a(i′, c)]",
     "both_contrasts": "a(i, c) − E_c′[a(i, c′)] − E_i′[a(i′, c)]",
     "nonce_contrast": "a(i, c) − a(i, nonce)",
+    "cat_projection": "ã − (ã·b̂) b̂, ã = a(i, c) − μ, b = E_c′[a(i, c′)] − μ",
+    "nonce_projection": "ã − (ã·b̂) b̂, ã = a(i, c) − μ, b = a(i, nonce) − μ",
 }
 
 ALL_SCOPE = "all"

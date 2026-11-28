@@ -15,7 +15,13 @@ Optional config keys:
   "nonce_contrast" is a(i, c) - a(i, nonce): the raw activation minus the
   mean activation of the same prompt with each nonce word as the category.
 - nonce_csv: the nonce prompts (data/processed/rosch/rosch_nonce.csv), with
-  the same prompt columns. Necessary for "nonce_contrast".
+  the same prompt columns. Necessary for "nonce_contrast" and
+  "nonce_projection".
+  The types "cat_projection" and "nonce_projection" remove only the component
+  along the baseline b, in place of b: ã - (ã . b̂) b̂, with ã = a(i, c) - μ and
+  b = baseline - μ (see projection_removal). μ is the mean raw activation over
+  all points of the prompt (each layer). On the page, a selector changes
+  between the subtracted and the projection types.
 - diagonal: "cv" (default) or "full". The method for the diagonal cells of
   the transfer matrices. "cv": each fold probe on its held-out items. "full":
   the full probe on all items it was trained on (in-sample, not held out).
@@ -436,13 +442,71 @@ def nonce_contrast(raw, nonce_values, order):
     return raw - nonce_values[np.array(order)].mean(axis=1)
 
 
+# Projection removal type: the contrast type that gives its baseline.
+PROJECTION_SOURCES = {
+    "cat_projection": "cat_contrast",
+    "nonce_projection": "nonce_contrast",
+}
+
+NONCE_TYPES = ("nonce_contrast", "nonce_projection")
+
+REMOVAL_LABELS = {
+    "subtract": "Subtract baseline",
+    "project": "Project out baseline (centred)",
+}
+
+
+def projection_removal(raw, contrast):
+    """Remove from each point the component along its centred baseline.
+
+    raw, contrast: (n_points, n_layers, d). The baseline is b = raw - contrast.
+    μ is the mean of raw over the points, for each layer. For each point and
+    layer, with ã = raw - μ and u = (b - μ) / |b - μ|, the result is
+    ã - (ã . u) u. If b - μ is zero, the result is ã.
+    """
+    raw = np.asarray(raw, dtype=np.float64)
+    contrast = np.asarray(contrast, dtype=np.float64)
+    mu = raw.mean(axis=0, keepdims=True)
+    centred = raw - mu
+    base = (raw - contrast) - mu
+    norm = np.linalg.norm(base, axis=-1, keepdims=True)
+    unit = np.divide(base, norm, out=np.zeros_like(base), where=norm > 0)
+    along = (centred * unit).sum(axis=-1, keepdims=True)
+    return centred - along * unit
+
+
+def add_projection_types(types, wanted):
+    """Add the projection types in wanted to types, from raw and their sources."""
+    for name, source in PROJECTION_SOURCES.items():
+        if name in wanted:
+            types[name] = projection_removal(types["raw"], types[source])
+
+
+def removal_modes(types):
+    """Return {"subtract": [types], "project": [types]} for the page selector.
+
+    "subtract" has the types that are not projection types. "project" has the
+    same list with each contrast type replaced by its projection type. None if
+    there are no projection types.
+    """
+    projections = [t for t in types if t in PROJECTION_SOURCES]
+    if not projections:
+        return None
+    subtract = [t for t in types if t not in PROJECTION_SOURCES]
+    replaced = {PROJECTION_SOURCES[t]: t for t in projections}
+    project = [replaced.get(t, t) for t in subtract]
+    project += [t for t in projections if t not in project]
+    return {"subtract": subtract, "project": project}
+
+
 def config_activation_types(config):
     types = list(config.get("activation_types") or ACTIVATION_TYPES)
     unknown = [t for t in types if t not in ACTIVATION_LABELS]
     if unknown:
         raise ValueError(f"Unknown activation types {unknown}")
-    if "nonce_contrast" in types and not config.get("nonce_csv"):
-        raise ValueError("The nonce_contrast type needs nonce_csv in the config")
+    nonce = [t for t in types if t in NONCE_TYPES]
+    if nonce and not config.get("nonce_csv"):
+        raise ValueError(f"The types {nonce} need nonce_csv in the config")
     return types
 
 
@@ -483,7 +547,7 @@ def load_points(
     check_same_points(cat_rows, cat_groups, item_rows, item_groups)
     point_rows = [cat_rows[target] for target, _ in cat_groups]
     nonce_rows = None
-    if "nonce_contrast" in wanted:
+    if any(t in NONCE_TYPES for t in wanted):
         nonce_rows = read_rows(nonce_csv or config["nonce_csv"])
         order = nonce_row_order(point_rows, nonce_rows)
 
@@ -505,6 +569,7 @@ def load_points(
             nonce_values = nonce_extracted.activations[config["position"]]
             types["nonce_contrast"] = nonce_contrast(types["raw"], nonce_values, order)
             del nonce_extracted, nonce_values
+        add_projection_types(types, wanted)
         metadata["activation_sources"][prompt] = sources
         types_by_prompt[prompt] = {
             name: types[name].astype(np.float32) for name in wanted
@@ -516,7 +581,7 @@ def load_points(
 
 def load_cat_points(config, lazy_model, metadata, cat_csv, prompt_columns, wanted):
     """load_points without the item contrast file."""
-    allowed = ("raw", "cat_contrast")
+    allowed = ("raw", "cat_contrast", "cat_projection")
     unknown = [t for t in wanted if t not in allowed]
     if unknown:
         raise ValueError(f"Types {unknown} need the item contrast file")
@@ -536,8 +601,9 @@ def load_cat_points(config, lazy_model, metadata, cat_csv, prompt_columns, wante
         )
         values = extracted.activations[config["position"]]
         types = {"raw": values[targets]}
-        if "cat_contrast" in wanted:
+        if "cat_contrast" in wanted or "cat_projection" in wanted:
             types["cat_contrast"] = mean_contrast(values, cat_groups)
+        add_projection_types(types, wanted)
         metadata["activation_sources"][prompt] = {"cat_contrast_csv": source}
         types_by_prompt[prompt] = {
             name: types[name].astype(np.float32) for name in wanted
@@ -680,12 +746,14 @@ def run(config, config_path):
                 "ambiguity": AMBIGUITY_LABELS,
                 "n_groups": {str(k): v for k, v in GROUP_LABELS.items()},
                 "metric": METRIC_LABELS,
+                "removal": REMOVAL_LABELS,
             },
             metric_chance=METRIC_CHANCE,
             prompt_formats={p: PROMPT_FORMATS.get(p, "") for p in prompts},
             cv_aggregate=config["cv_aggregate"],
             n_folds=config["n_folds"],
             diagonal=config_diagonal(config),
+            removal_modes=removal_modes(types),
         )
         if config["copy_html_to"] is not None:
             copy_dir = Path(config["copy_html_to"])

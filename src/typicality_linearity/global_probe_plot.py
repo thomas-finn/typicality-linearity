@@ -21,6 +21,10 @@ per activation type. Each is average linkage (UPGMA) on the distance
 rows and columns in the same leaf order, so the order changes with the
 selectors.
 
+With removal_modes (types with a projection removal), a "Baseline removal"
+selector changes the panels between the subtracted types and the
+projection types. Without it, all activation types are shown.
+
 On pages 3 and 4, the selected prompt format has an outline (its row and its
 column). Click a cell on any page to select its prompt or category.
 
@@ -114,6 +118,7 @@ def build_page_data(
     cv_aggregate,
     n_folds,
     diagonal="cv",
+    removal_modes=None,
 ):
     metrics = axes["metric"]
     transfer_ranges = {}
@@ -146,6 +151,7 @@ def build_page_data(
         "cvAggregate": cv_aggregate,
         "nFolds": n_folds,
         "diagonal": diagonal,
+        "removalModes": removal_modes,
         "ct": to_json_list(arrays["category_transfer"]),
         "cc": to_json_list(arrays["category_cosine"]),
         "pt": to_json_list(arrays["prompt_transfer"]),
@@ -266,6 +272,7 @@ __STYLE__</style>
   <label data-for="ct cc pt pc">Difference of means <select id="sel-groups"></select></label>
   <label data-for="ct cc pt pc">Prompt format <select id="sel-prompt"></select></label>
   <label data-for="ct pt">Metric <select id="sel-metric"></select></label>
+  <label data-for="ct cc pt pc" id="removal-label">Baseline removal <select id="sel-removal"></select></label>
 </div>
 <p class="context" id="context"></p>
 
@@ -289,6 +296,7 @@ const state = {
   groups: AX.n_groups.includes("3") ? "3" : AX.n_groups[0],
   prompt: AX.prompt[0],
   metric: AX.metric[0],
+  removal: DATA.removalModes ? Object.keys(DATA.removalModes)[0] : null,
 };
 const DIAG_FULL = DATA.diagonal === "full";
 const DIAG_LABEL = DIAG_FULL ? "in-sample" : "CV";
@@ -336,9 +344,28 @@ function matrixFor(typeIndex) {
   return base[c];
 }
 
+// The activation types of the panels, for the selected baseline removal.
+function visibleTypes() {
+  return DATA.removalModes ? DATA.removalModes[state.removal] : AX.activation_type;
+}
+
+function fillRemovalSelect() {
+  const select = document.getElementById("sel-removal");
+  select.innerHTML = "";
+  if (!DATA.removalModes) return;
+  Object.keys(DATA.removalModes).forEach(mode => {
+    const option = document.createElement("option");
+    option.value = mode;
+    option.textContent = DATA.labels.removal[mode] || mode;
+    if (mode === state.removal) option.selected = true;
+    select.appendChild(option);
+  });
+  select.onchange = e => { state.removal = e.target.value; buildPanels(); render(); };
+}
+
 // Four types: a 2x2 grid. Two or three types: one row, side by side.
 function gridColumns() {
-  const n = AX.activation_type.length;
+  const n = visibleTypes().length;
   return n === 4 ? 2 : Math.min(n, 3);
 }
 
@@ -346,7 +373,7 @@ function buildPanels() {
   document.documentElement.style.setProperty("--columns", gridColumns());
   const grid = document.getElementById("grid");
   grid.innerHTML = "";
-  AX.activation_type.forEach(t => {
+  visibleTypes().forEach(t => {
     const panel = document.createElement("div");
     panel.className = "panel";
     panel.innerHTML = `<h2>${escapeHtml(DATA.labels.activation_type[t])}</h2>` +
@@ -356,7 +383,7 @@ function buildPanels() {
   });
   const treeGrid = document.getElementById("tree-grid");
   treeGrid.innerHTML = "";
-  AX.activation_type.forEach(t => {
+  visibleTypes().forEach(t => {
     const panel = document.createElement("div");
     panel.className = "panel";
     panel.innerHTML = `<h2>${escapeHtml(DATA.labels.activation_type[t])}</h2>` +
@@ -405,7 +432,8 @@ function drawTrees() {
   const names = state.page === "cc" ? AX.category : AX.prompt;
   const selected = state.page === "cc" ? state.category : state.prompt;
   const yMax = Math.max(DATA.treeMax[state.page] * 1.08, 0.05);
-  AX.activation_type.forEach((t, ti) => {
+  visibleTypes().forEach(t => {
+    const ti = idx("activation_type", t);
     const { merges, cophenetic } = treeFor(ti);
     const div = document.getElementById(`tree-${t}`);
     const stats = document.getElementById(`tree-stats-${t}`);
@@ -476,7 +504,8 @@ function draw() {
   const valueName = isTransfer ? DATA.labels.metric[state.metric] : "cosine";
   const rowName = byCategory ? "train category" : "train prompt";
   const colName = byCategory ? "eval category" : "eval prompt";
-  AX.activation_type.forEach((t, ti) => {
+  visibleTypes().forEach((t, k) => {
+    const ti = idx("activation_type", t);
     const z = matrixFor(ti);
     // Cosine pages: rows and columns in the leaf order of the dendrogram below.
     let order = names.map((_, i) => i);
@@ -492,8 +521,8 @@ function draw() {
       texttemplate: "%{z:.2f}", textfont: { size: 8 },
       colorscale: colorscale, xgap: 2, ygap: 2, hoverongaps: false,
       hovertemplate: `${rowName}: %{y}<br>${colName}: %{x}<br><b>${valueName} %{z:.3f}</b><extra></extra>`,
-      showscale: ti === gridColumns() - 1,
-      colorbar: ti === gridColumns() - 1 ? {
+      showscale: k === gridColumns() - 1,
+      colorbar: k === gridColumns() - 1 ? {
         title: { text: valueName, font: { color: token("--text-secondary") } },
         tickfont: { color: token("--text-muted") }, thickness: 10, len: 0.9, outlinewidth: 0,
       } : undefined,
@@ -547,6 +576,7 @@ function render() {
   document.querySelectorAll(".filters label").forEach(label => {
     label.hidden = !label.dataset.for.split(" ").includes(state.page);
   });
+  if (!DATA.removalModes) document.getElementById("removal-label").hidden = true;
   const items = DATA.nItems[state.ambiguity];
   const total = Object.values(items).reduce((a, b) => a + b, 0);
   let context;
@@ -572,6 +602,7 @@ function init() {
   fillSelect("sel-groups", "n_groups", DATA.labels.n_groups, "groups");
   fillSelect("sel-prompt", "prompt", null, "prompt");
   fillSelect("sel-metric", "metric", DATA.labels.metric, "metric");
+  fillRemovalSelect();
   buildPanels();
   document.querySelectorAll(".tab").forEach(tab => {
     tab.onclick = () => {
