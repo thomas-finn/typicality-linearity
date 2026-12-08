@@ -8,6 +8,8 @@ This is a preliminary step, not an analysis. It extracts the residual stream act
 
 The same files as `../qwen2-5-1-5B/README.md`: all prompt files in `data/processed/rosch/`. 33 entries (110,175 prompts) are extracted with the model. The 18 entries of the two item contrast files are derived from the cache, without the model.
 
+From 2026-12-08 the config also has `rosch_nonce_category.csv` (1,695 rows) and `rosch_nonce_item.csv` (30 rows), first in `prompt_csvs`, so their entries are made first: 30 entries, 25,875 prompts. They are not in the 7B cache yet, so all 25,875 prompts are extracted with the model.
+
 ## Configuration
 
 `config.yaml`. Differences from the 1.5B step:

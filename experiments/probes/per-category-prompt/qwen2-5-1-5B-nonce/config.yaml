@@ -9,7 +9,7 @@ cat_contrast_csv: data/processed/rosch/rosch_mean_cat_contrast.csv
 item_contrast_csv: data/processed/rosch/rosch_mean_item_contrast.csv
 # The same prompts with each nonce word ("wugawrar", "njonjobura",
 # "duplambi") as the category: 3 rows for each item.
-nonce_csv: data/processed/rosch/rosch_nonce.csv
+nonce_csv: data/processed/rosch/rosch_nonce_category.csv
 # nonce_contrast: a(i, c) - mean over nonce words of a(i, nonce), the same
 # prompt format.
 # cat_projection / nonce_projection (added 2026-11-25): remove only the

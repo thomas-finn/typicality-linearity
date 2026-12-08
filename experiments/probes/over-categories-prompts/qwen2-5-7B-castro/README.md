@@ -9,10 +9,9 @@ The same as `../qwen2-5-1-5B-castro/`, for Qwen2.5-7B. Does the 7B typicality di
 - Training: the 565 rated Rosch pairs, raw activations of Qwen2.5-7B (the target rows of `data/processed/rosch/rosch_mean_cat_contrast.csv`), the 15 training prompt formats, layers 10, 15, 20, 25, period token.
 - Evaluation: the 1,561 Castro items in 70 categories, `data/processed/castro/castro_eval.csv`, prompts `castro_eval_1` to `castro_eval_3`. See `data/processed/castro/README.md`.
 
-Activation cache (checked 2026-11-28, `outputs/activation_cache/Qwen2.5-7B/`):
-- 10 of the 15 Rosch training entries are in the cache (activation run `20261110T145109Z`).
-- 5 entries are not in the cache: `rosch_typ_frame_1`, `rosch_typ_frame_3`, `rosch_hedge_1`, `rosch_hedge_2`, `rosch_hedge_3`. These prompts changed on 2026-11-18 (plural agreement, see `data/processed/rosch/README.md`), so the cache key changed. The run extracts them with the model (5 × 5,650 rows).
-- The 3 Castro entries are not in the cache. The run extracts them with the model (3 × 1,561 rows).
+Activation cache (checked 2026-11-29, `outputs/activation_cache/Qwen2.5-7B/`, the new cache from activation runs `20261128T131700Z` and `20261128T132501Z`):
+- All 15 Rosch training entries are in the cache, also the 5 prompts that changed on 2026-11-18 (`rosch_typ_frame_1`, `rosch_typ_frame_3`, `rosch_hedge_1` to `rosch_hedge_3`).
+- The 3 Castro entries are not in the cache (`castro_eval_1_49c5dc56734eb7c2`, `castro_eval_2_a1c9e27b79ee8ee7`, `castro_eval_3_fb869338271c7d96`). The run extracts them with the model (3 × 1,561 rows).
 
 The entries that the run makes are the same entries as a rerun of `experiments/activations/qwen2-5-7B/` would make for `rosch_mean_cat_contrast.csv`, so the other 7B experiments can use them.
 
@@ -28,15 +27,26 @@ All other settings are the same: raw activations only, the page 3 direction (dif
 
 ## Command
 
-Not for the local 16 GB Mac: the float32 weights are about 30 GB. Use a CUDA GPU with 40 GB or more (A100, H100); a 22 GB L4 gave out of memory in the activation step. From the repository root, on the GPU machine, with the 10 cached Rosch entries in `outputs/activation_cache/Qwen2.5-7B/`:
+Not for the local 16 GB Mac: the float32 weights are about 30 GB. Use a Colab A100 (40 GB or more); a 22 GB L4 gave out of memory in the activation step.
+
+On Colab, select an A100 runtime, then run these cells:
+
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+    !git clone https://github.com/thomas-finn/typicality-linearity.git /content/typicality-linearity
+    %cd /content/typicality-linearity
+    !bash scripts/colab_run_castro_7b.sh
+
+`scripts/colab_run_castro_7b.sh` checks that the GPU has 40 GB or more, runs `uv sync`, links `outputs/activation_cache` to the cache on Google Drive (`MyDrive/typicality-linearity/new_activations/activation_cache`, set `DRIVE_ROOT` to change it), then runs:
 
     uv run python scripts/run_castro_probes.py experiments/probes/over-categories-prompts/qwen2-5-7B-castro/config.yaml
 
-Estimated time: about 10-15 min on an A100 for the 8 new entries (32,933 prompts), and a few minutes for the probes. Disk: about 1.9 GB for the new cache entries (32,933 × 4 layers × 3584 × 4 bytes).
+The 15 Rosch entries are read from Drive and the 3 Castro entries are written to Drive (about 90 MB each). At the end the script copies the run directory and `castro_7b.log` to `new_activations/outputs/probes/global-direction/over-categories-prompts/qwen2-5-7B-castro/` on Drive. Estimated time: a few minutes to download and load the model, less than 1 min to extract, and a few minutes for the probes.
 
-After the run, copy back to the local machine:
-- the 8 new entries in `outputs/activation_cache/Qwen2.5-7B/` (`rosch_typ_frame_1_*`, `rosch_typ_frame_3_*`, `rosch_hedge_*`, `castro_eval_*`, the `.npz` and `.json` files)
-- `outputs/probes/global-direction/over-categories-prompts/qwen2-5-7B-castro/<run_id>/`
+After the run, copy to the local machine:
+- the 3 new `castro_eval_*` entries (`.npz` and `.json`) to `outputs/activation_cache/Qwen2.5-7B/`
+- the run directory to `outputs/probes/global-direction/over-categories-prompts/qwen2-5-7B-castro/`
 
 Later runs read all activations from the cache, so they can run on the local machine without the model.
 

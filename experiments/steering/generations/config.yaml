@@ -1,0 +1,106 @@
+experiment: steering-generations
+title: "Generation steering along the general typicality direction: Qwen2.5-1.5B"
+model: Qwen/Qwen2.5-1.5B
+# The model continues a list of category members that starts with three
+# typical or three atypical members.
+# Rosch (rating, 1 = most typical): the 3 most typical; atypical: low-rated
+# items that are still clear members.
+# Castro (no ratings): the 3 items listed by the most and by the fewest
+# participants (total_all).
+initial_prompts:
+  - category: bird
+    priming: typical
+    prompt: "Here is a list of birds: robin, sparrow, bluejay,"
+  - category: bird
+    priming: atypical
+    prompt: "Here is a list of birds: penguin, emu, ostrich,"
+  - category: weapon
+    priming: typical
+    prompt: "Here is a list of weapons: gun, pistol, revolver,"
+  - category: weapon
+    priming: atypical
+    prompt: "Here is a list of weapons: whip, slingshot, axe,"
+  - category: clothing
+    priming: typical
+    prompt: "Here is a list of clothing: pants, shirt, dress,"
+  - category: clothing
+    priming: atypical
+    prompt: "Here is a list of clothing: hat, glove, apron,"
+  - category: city
+    priming: typical
+    prompt: "Here is a list of cities: New York City, Los Angeles, Chicago,"
+  - category: city
+    priming: atypical
+    prompt: "Here is a list of cities: Tampa, Cleveland, Charlotte,"
+  - category: color
+    priming: typical
+    prompt: "Here is a list of colors: blue, red, green,"
+  - category: color
+    priming: atypical
+    prompt: "Here is a list of colors: lavender, gold, beige,"
+  - category: flower
+    priming: typical
+    prompt: "Here is a list of flowers: rose, tulip, daisy,"
+  - category: flower
+    priming: atypical
+    prompt: "Here is a list of flowers: marigold, geranium, hydrangea,"
+
+# Direction source: cached raw activations of the 15 training prompts at the
+# period token (the same cache entries as pole-01). General direction: pooled
+# over all categories and prompts.
+cat_contrast_csv: data/processed/rosch/rosch_mean_cat_contrast.csv
+prompt_columns:
+  - rosch_example
+  - rosch_neg
+  - rosch_simple
+  - rosch_fav
+  - rosch_story_1
+  - rosch_story_2
+  - rosch_story_neg
+  - rosch_typ_frame_1
+  - rosch_typ_frame_2
+  - rosch_typ_frame_3
+  - rosch_hedge_1
+  - rosch_hedge_2
+  - rosch_hedge_3
+  - rosch_cat_first_1
+  - rosch_cat_first_2
+# Extraction settings (part of the activation cache key), the same as
+# experiments/activations/qwen2-5-1-5B.
+layers: [10, 15, 20, 25]
+position: period
+activation_cache_dir: outputs/activation_cache
+# Items removed from the direction training.
+direction_ambiguity: exclude_core
+# Difference of means: most typical 1/3 minus least typical 1/3.
+n_groups: 3
+
+# Steering at hidden_states[layer]. One direction of each kind for each layer.
+steering_layers: [10, 15, 20, 25]
+# typicality: the general direction. random: a random unit direction from
+# (seed, layer), a control.
+direction_kinds: [typicality]
+# final: final prompt token only. continue: final prompt token and every
+# generated token. commas: each comma token, in the prompt and the generation.
+steer_modes: [commas]
+# alpha: fraction of the residual stream norm at each steered token.
+steering_constants: [-0.5, -0.4, -0.3, -0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5]
+
+# Sampling. All calls for prompt i use seed + i.
+n_samples: 3
+temperature: 0.7
+top_p: 0.9
+max_new_tokens: 20
+# true: stop a sample at the first generated token that contains a period.
+stop_at_period: false
+
+# Used only if the activation cache misses.
+batch_size: 16
+device: auto
+dtype: float32
+prefix_token: "<|endoftext|>"
+seed: 0
+output_dir: outputs/steering/generations
+html_name: generations-1-5B.html
+# A copy of the page goes here (in .gitignore). null: no copy.
+copy_html_to: experiments/steering/generations

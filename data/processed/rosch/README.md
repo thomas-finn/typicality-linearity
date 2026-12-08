@@ -94,11 +94,11 @@ Removed on 2026-11-20. `rosch_mean_item_contrast_eval.csv` had the layout of `ro
 - With the mean contrast baseline (`baselines.py`), the target row is the same as in `rosch_mean_cat_contrast.csv`, and the mean is over 19 categories in place of 9.
 - No evaluation version yet.
 - Activations: the rows of the 10 rated categories are copied from the cached entries of `rosch_mean_cat_contrast.csv` (`extend_from` in the activations config, see `activation_extraction.py`); only the rows of the new categories are extracted with the model.
-- Made by `scripts/make_rosch_prompts.py` (`build_mean_cat_contrast_extended_prompts`).
+- Removed on 2026-12-08. The file is deleted and `scripts/make_rosch_prompts.py` no longer makes it. `build_mean_cat_contrast_extended_prompts` in `rosch_prompts.py` can still make it.
 
 ## Nonce category prompts
 
-`rosch_nonce.csv` has the same 565 items and the same 15 prompt formats as `rosch_prompts.csv`, but the category in each prompt is a nonce word (a made-up word with no meaning). There are 3 nonce words, "wugawrar", "njonjobura" and "duplambi", and one row for each item and word (1,695 rows, in the order of `rosch_prompts.csv`, then the word order above). Use it to see what part of the activations comes from the item alone, without a real category.
+`rosch_nonce_category.csv` (named `rosch_nonce.csv` before 2026-12-08) has the same 565 items and the same 15 prompt formats as `rosch_prompts.csv`, but the category in each prompt is a nonce word (a made-up word with no meaning). There are 3 nonce words, "wugawrar", "njonjobura" and "duplambi", and one row for each item and word (1,695 rows, in the order of `rosch_prompts.csv`, then the word order above). Use it to see what part of the activations comes from the item alone, without a real category.
 
 - Example: "A doll is an example of a wugawrar.", "The problem with a doll is that he really did not like njonjoburas.", "One kind of duplambi is a doll."
 - The nonce words are count nouns in all prompts: "a wugawrar" after "an example of", "wugawrars" for the general form (`rosch_story_1`, `rosch_story_2`), "a typical wugawrar". This is also true for the rows of the mass categories clothing and furniture.
@@ -107,6 +107,16 @@ Removed on 2026-11-20. `rosch_mean_item_contrast_eval.csv` had the layout of `ro
 - Columns: `item`, `category` (the rated category; it is not in the prompts), `nonce_category` (the nonce word in the prompts), `item_text`, `is_ambiguous_extended`, `is_ambiguous_core`, then one column for each prompt format. There are no `rating` and `rating_zscore` columns; join on `item` and `category` to get them from `rosch_prompts.csv`.
 - The evaluation formats (`rosch_eval_*`) are not in this file, because they are not in `rosch_prompts.csv`. Until 2026-11-20 they were in `rosch_nonce_eval.csv`. That file is removed: the evaluation prompts use only the raw activations, so they need no nonce prompts.
 - Made by `scripts/make_rosch_prompts.py` (`build_nonce_prompts` in `rosch_prompts.py`).
+
+## Nonce item prompts
+
+`rosch_nonce_item.csv` is the mirror of `rosch_nonce_category.csv`: the category is real and the item in each prompt is one of the same 3 nonce words. There is one row for each category and word (10 categories × 3 words = 30 rows, in the category order of `CATEGORY_FORMS`, then the word order "wugawrar", "njonjobura", "duplambi"). Use it to see what part of the activations comes from the category alone, without a real item.
+
+- Example: "A wugawrar is an example of a toy.", "Njonjobura: sport.", "An example of a vehicle is a duplambi."
+- The nonce item is a singular count noun in all prompts ("a wugawrar"). The category keeps its normal forms, also for the mass categories ("A wugawrar is typical clothing.").
+- Columns: `category`, `nonce_item` (the nonce word in the prompts), `item_text` (the same nonce word), then one column for each prompt format. There is no `item` column, because no real item is in the prompts; join on `category` to use the rows with the rated items.
+- No evaluation version.
+- Made by `scripts/make_rosch_prompts.py` (`build_nonce_item_prompts` in `rosch_prompts.py`).
 
 ## Plural items
 

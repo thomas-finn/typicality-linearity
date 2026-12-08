@@ -3,9 +3,10 @@ model: Qwen/Qwen2.5-1.5B
 # All prompt files in data/processed/rosch/. Each prompt column of each file is
 # one cache entry.
 prompt_csvs:
+  - data/processed/rosch/rosch_nonce_category.csv
+  - data/processed/rosch/rosch_nonce_item.csv
   - data/processed/rosch/rosch_prompts.csv
   - data/processed/rosch/rosch_mean_cat_contrast.csv
-  - data/processed/rosch/rosch_mean_cat_contrast_extended.csv
   - data/processed/rosch/rosch_mean_item_contrast.csv
   - data/processed/rosch/rosch_eval.csv
 # all: every column that starts with "rosch_". Or give a list of column names.
@@ -15,15 +16,11 @@ prompt_columns: all
 # contrast entries, without the model.
 derive_from:
   data/processed/rosch/rosch_mean_item_contrast.csv: data/processed/rosch/rosch_mean_cat_contrast.csv
-# Target file: source file. The rows that are in the source are copied from
-# its cached entries; only the other rows are extracted with the model. The
-# extended file has the 10 rated categories of the category contrast file and
-# 10 more categories.
-extend_from:
-  data/processed/rosch/rosch_mean_cat_contrast_extended.csv: data/processed/rosch/rosch_mean_cat_contrast.csv
 # Extraction settings. These are part of the activation cache key.
 # Layer L is the residual stream after transformer block L (hidden_states[L]).
-layers: [10, 15, 20, 25]
+# All layers: 0 (the embeddings) to 28 (the last of the 28 blocks).
+# Until 2026-12-08: [10, 15, 20, 25].
+layers: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
 # period: the token that contains the final period of the prompt.
 positions: [period]
 batch_size: 16

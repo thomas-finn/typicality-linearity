@@ -9,7 +9,7 @@ The mean category contrast subtracts the mean over the 9 other real categories, 
 ## Dataset
 
 - `data/processed/rosch/rosch_mean_cat_contrast.csv` (raw activations from the 565 target rows, and the mean category contrast).
-- `data/processed/rosch/rosch_nonce.csv`: the same 565 items and 15 prompt formats, with each of the 3 nonce words "wugawrar", "njonjobura" and "duplambi" as the category (1,695 rows; see `data/processed/rosch/README.md`). The nonce words are count nouns in all prompts, also for clothing and furniture items. The tokenizer splits them into 4, 4 and 3 tokens (` w ug aw rar`, ` n jon job ura`, ` dup l ambi`); the period is a separate, last token in all 25,425 nonce prompts (checked with the tokenizer).
+- `data/processed/rosch/rosch_nonce_category.csv`: the same 565 items and 15 prompt formats, with each of the 3 nonce words "wugawrar", "njonjobura" and "duplambi" as the category (1,695 rows; see `data/processed/rosch/README.md`). The nonce words are count nouns in all prompts, also for clothing and furniture items. The tokenizer splits them into 4, 4 and 3 tokens (` w ug aw rar`, ` n jon job ura`, ` dup l ambi`); the period is a separate, last token in all 25,425 nonce prompts (checked with the tokenizer).
 - `data/processed/rosch/rosch_mean_item_contrast.csv` is read for the point check only; the item contrast types are not used.
 - The 15 training prompt formats.
 - Ambiguous items: 34 core, 41 extended.
@@ -20,7 +20,7 @@ The mean category contrast subtracts the mean over the 9 other real categories, 
 `config.yaml`. The same as `../qwen2-5-1-5B/config.yaml`, with these changes:
 
 - `activation_types: [raw, cat_contrast, nonce_contrast, cat_projection, nonce_projection]` (the projection types since 2026-11-25, see below). Nonce contrast = a(i, c) − mean_w a(i, w): the raw activation minus the mean activation of the same prompt format over the 3 nonce words w. The nonce rows are matched to the point by (item, rated category).
-- `nonce_csv: data/processed/rosch/rosch_nonce.csv`.
+- `nonce_csv: data/processed/rosch/rosch_nonce_category.csv`.
 - Projection removal types (added 2026-11-25): `cat_projection` and `nonce_projection`. These remove only the component of the activation along the baseline b, in place of all of b. For each point, prompt and layer: ã = a(i, c) − μ, b̃ = b − μ, result = ã − (ã · b̂) b̂ with b̂ = b̃ / |b̃|. b is E_c′[a(i, c′)] (category) or the mean over the 3 nonce words of a(i, w) (nonce). μ is the mean raw activation over all 565 points of the prompt (also in the settings that exclude ambiguous items); it uses no labels. The centring is necessary: without it, b has cosine 0.98 (category) and 0.92 (nonce) with μ at L15, so the projection would remove almost the same direction for all points. On `rosch_example` (cache), the mean cosine of ã and b̃ is 0.30 (category) and 0.09 (nonce) at L15, against 0.98 and 0.91 without centring. The page has a "Baseline removal" selector (subtract / project out, centred) that changes the two contrast panels; the raw panel stays. As for the other types, the probes are trained on the projection types and scored on raw activations.
 - `experiment`, `title`, `output_dir` and `html_name` (`qwen2-5-1-5B-nonce.html`).
 

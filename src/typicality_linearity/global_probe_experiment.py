@@ -14,7 +14,7 @@ Optional config keys:
 - activation_types: the types to use (default: the four above). The type
   "nonce_contrast" is a(i, c) - a(i, nonce): the raw activation minus the
   mean activation of the same prompt with each nonce word as the category.
-- nonce_csv: the nonce prompts (data/processed/rosch/rosch_nonce.csv), with
+- nonce_csv: the nonce prompts (data/processed/rosch/rosch_nonce_category.csv), with
   the same prompt columns. Necessary for "nonce_contrast" and
   "nonce_projection".
   The types "cat_projection" and "nonce_projection" remove only the component

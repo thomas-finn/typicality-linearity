@@ -27,6 +27,30 @@ Outputs in `outputs/probes/global-direction/over-categories-prompts/qwen2-5-7B/<
 
 ## Result
 
+Run `20261129T181059Z` (2026-11-29, 7 min 6 s, local CPU, all 33 activation entries from the cache, model not loaded), status completed, 432 rows, no NaN values. Git `f6d3232`, not dirty. Page: 4.3 MB; the page copy in `experiments/probes/` is from this run. This is the first run with raw scoring (2026-11-20) and `diagonal: full` (2026-11-18). Activations: the new cache from extraction runs `20261128T131700Z` and `20261128T132501Z` (Colab), in which `rosch_typ_frame_1`, `rosch_typ_frame_3` and `rosch_hedge_1` to `rosch_hedge_3` use the prompts with plural agreement (2026-11-18). The tables below this paragraph are from the earlier runs.
+
+The within-prompt and within-category columns are now in-sample (`diagonal: full`), not CV, so they are not comparable with the CV values in the tables below. Layer 15, thirds, include all, Spearman, new [run `20261112T164642Z`]:
+
+| Type | Pooled over categories: between prompts | Pooled over prompts: between categories | Eval prompts, page 1 mean | Eval prompts, page 3 mean |
+|:-|-:|-:|-:|-:|
+| Raw | 0.44 [0.44] | 0.38 [0.38] | 0.39 [0.39] | 0.52 [0.52] |
+| Category contrast | 0.44 [0.46] | 0.40 [0.40] | 0.38 [0.44] | 0.50 [0.54] |
+| Item contrast | 0.44 [0.42] | 0.39 [0.37] | 0.39 [0.36] | 0.52 [0.49] |
+| Both contrasts | 0.44 [0.44] | 0.39 [0.38] | 0.38 [0.41] | 0.51 [0.53] |
+
+By layer, thirds, include all (between prompts / between categories / eval page 1 mean):
+
+| Type | L10 | L15 | L20 | L25 |
+|:-|:-|:-|:-|:-|
+| Raw | 0.48 / 0.32 / 0.46 | 0.44 / 0.38 / 0.39 | 0.34 / 0.34 / 0.26 | 0.34 / 0.22 / 0.30 |
+| Category contrast | 0.47 / 0.36 / 0.44 | 0.44 / 0.40 / 0.38 | 0.33 / 0.33 / 0.28 | 0.23 / 0.22 / 0.25 |
+| Item contrast | 0.48 / 0.32 / 0.46 | 0.44 / 0.39 / 0.39 | 0.34 / 0.35 / 0.27 | 0.33 / 0.21 / 0.30 |
+| Both contrasts | 0.46 / 0.35 / 0.44 | 0.44 / 0.39 / 0.38 | 0.32 / 0.32 / 0.28 | 0.23 / 0.20 / 0.25 |
+
+- The raw rows change by 0.002 or less: the changed prompts (5 of 15) have almost no effect.
+- With raw scoring, the four activation types are almost the same. The category contrast no longer has an advantage on the evaluation prompts (L10 0.52 → 0.44, L15 0.44 → 0.38), so the earlier advantage came from scoring on category contrast activations. The item contrast increases by 0.02 to 0.03.
+- Category contrast, layer 15, thirds, excluding ambiguous items (between prompts / between categories / eval page 1): 0.45 / 0.44 / 0.39 (core), 0.45 / 0.44 / 0.40 (extended).
+
 Run `20261112T164642Z` (2026-11-12, 4 min 0 s, local CPU, all activations from the cache), status completed. The same as run `20261112T152036Z` (`summary.csv` is identical), but each heatmap cell now shows its value (2 decimals). The page copy in `experiments/probes/` is from this run.
 
 Run `20261112T152036Z` (2026-11-12, 3 min 59 s, local CPU, all activations from the cache, model not loaded), status completed, 144 settings, no NaN values. Page: 4.4 MB. Rerun after the change to the ambiguous items: the ambiguity settings are now `exclude_core` (34 items, `is_ambiguous_core`) and `exclude_extended` (41 items, `is_ambiguous_extended`). They replace `exclude_lenient` (39 items) and `exclude_strict` (72 items); see `data/processed/rosch/README.md`. Items: 565 / 531 / 524 (include / exclude core / exclude extended). The include values are the same as in the earlier run (max difference 0). Git `88c73a3` with uncommitted changes (`dirty: true`): the ambiguity change. The values for exclude core and exclude extended below are from this run. All other values do not change.

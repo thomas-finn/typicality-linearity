@@ -13,7 +13,7 @@ The mean category contrast subtracts the mean over the 9 other real categories, 
 ## Dataset
 
 - The same as `../qwen2-5-1-5B/`: the 565 rated pairs from `data/processed/rosch/rosch_mean_cat_contrast.csv`, the 15 training prompt formats and the 3 evaluation prompts (`rosch_eval_1` to `rosch_eval_3`, from `data/processed/rosch/rosch_eval.csv`).
-- `data/processed/rosch/rosch_nonce.csv`: the nonce prompts in the 15 training formats (1,695 rows), as in the per-category nonce experiment.
+- `data/processed/rosch/rosch_nonce_category.csv`: the nonce prompts in the 15 training formats (1,695 rows), as in the per-category nonce experiment.
 - `data/processed/rosch/rosch_nonce_eval.csv` (new): the nonce prompts in the 3 evaluation formats (1,695 rows), for the nonce contrast of the evaluation prompts. Removed on 2026-11-20, with `write_nonce_eval_suite`: the evaluation prompts use only the raw activations, so the file is not read.
 - `data/processed/rosch/rosch_mean_item_contrast.csv` is read for the point check only; the item contrast types are not used. Runs before 2026-11-20 also read `rosch_mean_item_contrast_eval.csv` for the point check of the evaluation prompts. Since 2026-11-20 that file is removed: the evaluation prompts use only the raw activations, which come from the target rows of `rosch_eval.csv`. The file was used only for a point check, so the results do not change.
 - Ambiguous items: 34 core, 41 extended.
@@ -24,7 +24,7 @@ The mean category contrast subtracts the mean over the 9 other real categories, 
 `config.yaml`. The same as `../qwen2-5-1-5B/config.yaml`, with these changes:
 
 - `activation_types: [raw, cat_contrast, nonce_contrast]`. Nonce contrast = a(i, c) − mean_w a(i, w), the mean over the 3 nonce words w of the same prompt format. The nonce rows are matched to the points by (item, rated category).
-- `nonce_csv: data/processed/rosch/rosch_nonce.csv`. The evaluation prompts are scored on raw activations, so no nonce file for the evaluation prompts is necessary (`eval_nonce_csv` was removed on 2026-11-20).
+- `nonce_csv: data/processed/rosch/rosch_nonce_category.csv`. The evaluation prompts are scored on raw activations, so no nonce file for the evaluation prompts is necessary (`eval_nonce_csv` was removed on 2026-11-20).
 - `experiment`, `title`, `output_dir` and `html_name` (`qwen2-5-1-5B-nonce.html`).
 
 All other settings are the same: layers 10, 15, 20, 25, period token, float32, prefix token `<|endoftext|>`; ambiguity include / exclude core / exclude extended; halves / thirds / quarters; `over_categories_groups: per_category`; Spearman, Pearson, Wilcoxon AUC; 5 folds (seed 0); `cv_aggregate: fold_zscored`. 3 × 3 × 4 × 3 = 108 settings. See `../qwen2-5-1-5B/README.md` for the three pages.

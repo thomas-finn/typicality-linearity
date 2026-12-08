@@ -617,6 +617,31 @@ def build_nonce_prompts(rows, words=NONCE_CATEGORIES):
     return prompt_rows
 
 
+def build_nonce_item_prompts(categories=None, words=NONCE_CATEGORIES):
+    """Return one row per category and nonce word, with the word as the item.
+
+    The mirror of build_nonce_prompts: the category is real and the item is
+    the nonce word, a singular count noun ("A wugawrar is an example of a
+    toy."). categories: {name: CategoryForms}, in row order. The default is
+    CATEGORY_FORMS. `nonce_item` and `item_text` are the word in the prompts.
+    """
+    if categories is None:
+        categories = CATEGORY_FORMS
+    prompt_rows = []
+    for category, cat in categories.items():
+        for word in words:
+            item = count(word)
+            prompt_row = {
+                "category": category,
+                "nonce_item": word,
+                "item_text": item.text,
+            }
+            for name, template in TEMPLATES.items():
+                prompt_row[name] = template(item, cat)
+            prompt_rows.append(prompt_row)
+    return prompt_rows
+
+
 def build_mean_cat_contrast_prompts(rows, templates=None, categories=None):
     """Return one row per item and category, for all categories.
 
@@ -856,4 +881,11 @@ def write_nonce_suite(ratings_path, out_path):
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_prompts(build_nonce_prompts(read_ratings(ratings_path)), path)
+    return path
+
+
+def write_nonce_item_suite(out_path):
+    path = Path(out_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_prompts(build_nonce_item_prompts(), path)
     return path

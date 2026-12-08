@@ -16,7 +16,7 @@ scores: [1, 2, 3, 4, 5, 6, 7]
 cat_contrast_csv: data/processed/rosch/rosch_mean_cat_contrast.csv
 # Necessary for load_points; the item contrast types are not used.
 item_contrast_csv: data/processed/rosch/rosch_mean_item_contrast.csv
-nonce_csv: data/processed/rosch/rosch_nonce.csv
+nonce_csv: data/processed/rosch/rosch_nonce_category.csv
 activation_types: [raw, cat_contrast, nonce_contrast]
 prompt_columns:
   - rosch_example

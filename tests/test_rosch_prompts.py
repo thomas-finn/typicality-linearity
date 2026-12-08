@@ -345,6 +345,33 @@ def test_nonce_prompts():
     assert tennis["rosch_hedge_1"] == "Technically, tennis is a wugawrar."
 
 
+def test_nonce_item_prompts():
+    from typicality_linearity.rosch_prompts import (
+        CATEGORY_FORMS,
+        NONCE_CATEGORIES,
+        build_nonce_item_prompts,
+    )
+
+    rows = build_nonce_item_prompts()
+    assert len(rows) == len(CATEGORY_FORMS) * len(NONCE_CATEGORIES)
+    assert "item" not in rows[0] and "rating" not in rows[0]
+    assert set(TEMPLATES) <= set(rows[0])
+    prompts = [tuple(row[name] for name in TEMPLATES) for row in rows]
+    assert len(set(prompts)) == len(prompts)
+    for i, row in enumerate(rows):
+        assert row["category"] == list(CATEGORY_FORMS)[i // 3]
+        assert row["nonce_item"] == NONCE_CATEGORIES[i % 3]
+        assert row["item_text"] == row["nonce_item"]
+    toys = [r for r in rows if r["category"] == "toy"]
+    assert toys[0]["rosch_example"] == "A wugawrar is an example of a toy."
+    assert toys[0]["rosch_simple"] == "Wugawrar: toy."
+    assert toys[0]["rosch_story_1"].endswith("thought about toys.")
+    assert toys[0]["rosch_cat_first_2"] == "An example of a toy is a wugawrar."
+    assert toys[2]["rosch_example"] == "A duplambi is an example of a toy."
+    clothing = next(r for r in rows if r["category"] == "clothing")
+    assert clothing["rosch_typ_frame_1"] == "A wugawrar is typical clothing."
+
+
 def test_nonce_prompts_agree_with_plural_items():
     from typicality_linearity.rosch_prompts import (
         EVAL_TEMPLATES,

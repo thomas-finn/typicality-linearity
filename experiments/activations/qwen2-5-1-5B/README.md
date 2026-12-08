@@ -14,20 +14,22 @@ All prompt files in `data/processed/rosch/` (see `data/processed/rosch/README.md
 | `rosch_mean_cat_contrast.csv` | 5650 | 15 |
 | `rosch_mean_item_contrast.csv` | 5650 (seed 0) | 15 |
 | `rosch_eval.csv` | 5650 | 3 |
+| `rosch_nonce_category.csv` (added 2026-12-08) | 1695 | 15 |
+| `rosch_nonce_item.csv` (added 2026-12-08) | 30 | 15 |
 
-48 cache entries, 194,925 prompts (94,700 different prompts). 33 entries (110,175 prompts) are extracted with the model. The 15 entries of `rosch_mean_item_contrast.csv` are derived from the cache, without the model (see below).
+From 2026-12-08 the two nonce files are first in `prompt_csvs`, so their entries are made first. This adds 30 entries and 25,875 prompts; the `rosch_nonce_category.csv` entries are already in the cache (from the nonce probe experiments), so only the 450 prompts of `rosch_nonce_item.csv` are extracted with the model (estimate: less than 1 min plus model load on MPS, about 11 MB). Before 2026-12-08: 48 cache entries, 194,925 prompts (94,700 different prompts). 33 entries (110,175 prompts) are extracted with the model. The 15 entries of `rosch_mean_item_contrast.csv` are derived from the cache, without the model (see below).
 
 ## Configuration
 
 `config.yaml`:
 
 - Model `Qwen/Qwen2.5-1.5B`, float32, prefix token `<|endoftext|>`.
-- Layers 10, 15, 20, 25 (`hidden_states[L]`, the residual stream after block L).
+- Layers 0 to 28 (`hidden_states[L]`, the residual stream after block L; 0 is the embeddings), from 2026-12-08. Before: layers 10, 15, 20, 25. The layers are part of the cache key, so the next run extracts all entries again (about 136,000 prompts with the model, about 2 h on MPS; about 39 GB of new cache, 15 GB of it the derived item contrast entries). The 4-layer entries stay in the cache, and experiments with `layers: [10, 15, 20, 25]` still read them.
 - Position `period`: the token that contains the final period. A check with the tokenizer shows that for all 94,700 prompts this token is "." alone and is the last token of the prompt.
 - Cache: `outputs/activation_cache/Qwen2.5-1.5B/` (one subdirectory for each model, from 2026-11-10; the manifests of the earlier runs show the old flat paths). One entry per (file, prompt column). The cache key is the model, dtype, layers, positions, prefix token, and the prompt and item texts (see `activation_cache.py`). Experiments with the same settings and prompts use these entries.
 - Derived entries (`derive_from`): every prompt of `rosch_mean_item_contrast.csv` is also in `rosch_mean_cat_contrast.csv`, with the same item text. So each item contrast entry is made from the category contrast entry of the same column: each row takes the activations of the category contrast row with the same prompt and item text. All 15 columns match for all rows (checked before the run). The derived entry has its own cache key and is a normal entry for experiments. Its JSON file has `derived_from` with the key of the source entry. The prompts are the same, so only the batch and the padding are different from a direct extraction.
-- Extended entries (`extend_from`, added 2026-11-18): `rosch_mean_cat_contrast_extended.csv` has the rows of `rosch_mean_cat_contrast.csv` and the rows of 10 new categories. The rows of the rated categories are copied from the category contrast entries; only the 5,650 new rows per column are extracted with the model (15 columns, 84,750 prompts). The manifest column `n_model_rows` gives the number of rows extracted with the model for each entry.
-- Size: about 4.8 GB (n_prompts × 4 layers × 1536 × 4 bytes). The derived entries are copies, about 2.1 GB of this.
+- Extended entries (`extend_from`, added 2026-11-18): `rosch_mean_cat_contrast_extended.csv` has the rows of `rosch_mean_cat_contrast.csv` and the rows of 10 new categories. The rows of the rated categories are copied from the category contrast entries; only the 5,650 new rows per column are extracted with the model (15 columns, 84,750 prompts). The manifest column `n_model_rows` gives the number of rows extracted with the model for each entry. Removed on 2026-12-08: the file is deleted, and the config has no `extend_from` and no longer lists the file. The cache entries of run `20261118T165006Z` are not deleted.
+- Size with 4 layers: about 4.8 GB (n_prompts × 4 layers × 1536 × 4 bytes). The derived entries are copies, about 2.1 GB of this.
 
 The old cache was deleted on 2026-11-08 before this step, so all entries come from this extraction.
 

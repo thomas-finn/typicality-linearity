@@ -3,6 +3,8 @@ model: Qwen/Qwen2.5-7B
 # All prompt files in data/processed/rosch/. Each prompt column of each file is
 # one cache entry.
 prompt_csvs:
+  - data/processed/rosch/rosch_nonce_category.csv
+  - data/processed/rosch/rosch_nonce_item.csv
   - data/processed/rosch/rosch_prompts.csv
   - data/processed/rosch/rosch_mean_cat_contrast.csv
   - data/processed/rosch/rosch_mean_item_contrast.csv
