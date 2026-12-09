@@ -6,3 +6,6 @@ __pycache__/
 
 # Copies of generated HTML pages in experiment folders
 experiments/**/*.html
+
+# macOS folder metadata
+.DS_Store
