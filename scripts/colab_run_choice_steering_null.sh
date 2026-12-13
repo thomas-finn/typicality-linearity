@@ -55,7 +55,9 @@ if ! command -v uv > /dev/null; then
 fi
 uv sync
 
-# 4. Run.
+# 4. Run. Colab sets MPLBACKEND to its notebook backend, which is not in the
+# project environment: the figures use Agg (files only).
+export MPLBACKEND=Agg
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 uv run python scripts/run_choice_steering.py "$CONFIG" 2>&1 | tee choice_steering_null.log
 
