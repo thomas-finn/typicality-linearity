@@ -19,7 +19,9 @@ Two steps:
    it is the same as the probe). The vector is added at the last context
    token only (see choice_steering.py).
 
-Optional keys: `row_batch_size` (the most rows of one context in one forward
+Optional keys: `steer_position` ("last_context", the default: the last
+context token; "target_last": the last token of the target item in the last
+choice of the context, also in the nonce trials), `row_batch_size` (the most rows of one context in one forward
 pass; default all), `allow_tf32` (default false), `html_name` and
 `copy_html_to`.
 
@@ -79,6 +81,7 @@ import yaml
 from typicality_linearity.choice_steering import (
     category_directions,
     random_direction,
+    steer_token_index,
     steered_log_probs,
 )
 from typicality_linearity.choice_typicality import (
@@ -138,6 +141,13 @@ DIRECTION_KEYS = (
     "random_seed",
 )
 METRIC_NAMES = ("spearman", "pearson", "slope", "mean")
+LAST_CONTEXT = "last_context"
+TARGET_LAST = "target_last"
+STEER_POSITIONS = (LAST_CONTEXT, TARGET_LAST)
+STEER_TEXT = {
+    LAST_CONTEXT: "the last context token",
+    TARGET_LAST: "the last token of the target item",
+}
 SCORE_KINDS = ("score", "real", "nonce")
 PROBE = "probe"
 RANDOM = "random"
@@ -175,11 +185,20 @@ def load_config(path):
     for metric in config["metrics"]:
         if metric not in METRIC_NAMES:
             raise ValueError(f"Unknown metric {metric!r}; use one of {METRIC_NAMES}")
+    if steer_position(config) not in STEER_POSITIONS:
+        raise ValueError(
+            f"Unknown steer_position {steer_position(config)!r}; "
+            f"use one of {STEER_POSITIONS}"
+        )
     if 0 not in config["alphas"]:
         raise ValueError("alphas must contain 0 (the unsteered baseline)")
     if config["layer"] not in config["directions"]["layers"]:
         raise ValueError("The steering layer must be in directions.layers")
     return config
+
+
+def steer_position(config):
+    return config.get("steer_position", LAST_CONTEXT)
 
 
 def typicality_of(config, rows):
@@ -385,19 +404,32 @@ def score_trials(config, trials, settings, metadata):
     metadata["allow_tf32"] = bool(config.get("allow_tf32", False))
     tokenizer, model = load_model(config["model"], device, config["dtype"])
     jobs = []
+    steered_tokens = {}
     for trial in trials:
         probe_index = categories.index(trial["category"])
         job_settings = []
         for name, alpha in settings:
             index = probe_index if name == PROBE else random_index[name]
             job_settings.append((index, alpha))
-        jobs.append(
-            {
-                "context": trial["context"],
-                "continuations": [" " + trial["target"], " " + trial["anchor"]],
-                "settings": job_settings,
-            }
-        )
+        job = {
+            "context": trial["context"],
+            "continuations": [" " + trial["target"], " " + trial["anchor"]],
+            "settings": job_settings,
+        }
+        if steer_position(config) == TARGET_LAST:
+            job["steer_index"] = steer_token_index(
+                tokenizer, trial["context"], trial["target_end"]
+            )
+            # One example per category, condition and order.
+            key = f"{trial['category']} {trial['condition']} {trial['order']}"
+            if key not in steered_tokens:
+                ids = tokenizer.encode(trial["context"], add_special_tokens=False)
+                steered_tokens[key] = tokenizer.decode(
+                    ids[job["steer_index"] - 2 : job["steer_index"] + 1]
+                )
+        jobs.append(job)
+    metadata["steer_position"] = steer_position(config)
+    metadata["steered_token_examples"] = steered_tokens
     return steered_log_probs(
         model,
         tokenizer,
@@ -714,6 +746,7 @@ def run(config, config_path, scorer=score_trials, categories_subset=None):
             model_name=config["model"].split("/")[-1],
             layer=config["layer"],
             significance=significance,
+            steer_text=STEER_TEXT[steer_position(config)],
         )
         if config["copy_png_to"] is not None:
             copy_dir = Path(config["copy_png_to"])

@@ -61,6 +61,21 @@ def open_choice(first, second, category_text, prompt_format=OF_THE):
     )
 
 
+def item_starts(first, category_text, prompt_format=OF_THE):
+    """Return the character positions of the first and the second item in
+    open_choice(first, second, category_text, prompt_format)."""
+    check_prompt_format(prompt_format)
+    if prompt_format == QUESTION:
+        first_start = len(
+            f"Question: Which is a better example of {category_text}, the "
+        )
+        second_start = first_start + len(f"{first} or the ")
+    else:
+        first_start = len("Of the ")
+        second_start = first_start + len(f"{first} and the ")
+    return first_start, second_start
+
+
 def example_sentence(example, prompt_format=OF_THE):
     """One solved example: {category, first, second, answer}."""
     if example["answer"] not in (example["first"], example["second"]):
@@ -143,6 +158,26 @@ def make_trials(rows, examples, swaps, nonce_word, prompt_format=OF_THE):
                     else:
                         first, second = anchor["item_text"], target["item_text"]
                     for condition, category_text in texts.items():
+                        context = choice_context(
+                            category_examples,
+                            first,
+                            second,
+                            category_text,
+                            prompt_format,
+                        )
+                        # The character position where the target ends, in
+                        # the last choice of the context.
+                        opening = open_choice(
+                            first, second, category_text, prompt_format
+                        )
+                        starts = item_starts(first, category_text, prompt_format)
+                        start = starts[0] if order == "target_first" else starts[1]
+                        target_end = (
+                            len(context)
+                            - len(opening)
+                            + start
+                            + len(target["item_text"])
+                        )
                         trials.append(
                             {
                                 "target_index": target_index,
@@ -152,13 +187,8 @@ def make_trials(rows, examples, swaps, nonce_word, prompt_format=OF_THE):
                                 "anchor_level": level,
                                 "order": order,
                                 "condition": condition,
-                                "context": choice_context(
-                                    category_examples,
-                                    first,
-                                    second,
-                                    category_text,
-                                    prompt_format,
-                                ),
+                                "context": context,
+                                "target_end": target_end,
                             }
                         )
     return trials

@@ -4,7 +4,9 @@ One panel per metric (Spearman with typicality, slope on typicality, mean
 score), for the score (real − nonce), the mean over the categories. One line
 for the probe direction. With one random direction, one line for it; with
 more (significance.csv), the 95% range and the median of the random
-directions. The style is the same as the figures of loo_probe_png.py.
+directions, and an asterisk at each probe point with p_alphas < alpha (the
+change from alpha = 0, two-sided, corrected over the alpha values). The
+style is the same as the figures of loo_probe_png.py.
 """
 
 import matplotlib
@@ -40,13 +42,15 @@ def alpha_series(summary, direction, metric, ambiguity, score_kind="score"):
 
 
 def null_series(significance, metric, ambiguity, score_kind="score", scope="mean"):
-    """Return (alphas, q025, q500, q975, n_random) from significance rows."""
+    """Return (alphas, q025, q500, q975, p_alphas, n_random) from significance
+    rows."""
     points = sorted(
         (
             float(r["alpha"]),
             float(r["null_q025"]),
             float(r["null_q500"]),
             float(r["null_q975"]),
+            float(r["p_alphas"]),
             int(r["n_random"]),
         )
         for r in significance
@@ -56,11 +60,18 @@ def null_series(significance, metric, ambiguity, score_kind="score", scope="mean
         and r["scope"] == scope
     )
     columns = list(zip(*points))
-    return [list(c) for c in columns[:4]] + [columns[4][0]]
+    return [list(c) for c in columns[:5]] + [columns[5][0]]
 
 
 def plot_alpha_figure(
-    summary, ambiguity, model_name, layer, score_kind="score", significance=None
+    summary,
+    ambiguity,
+    model_name,
+    layer,
+    score_kind="score",
+    significance=None,
+    steer_text="the last context token",
+    alpha_level=0.05,
 ):
     metrics = {row["metric"] for row in summary}
     panels = [(m, label) for m, label in PANELS if m in metrics]
@@ -70,7 +81,7 @@ def plot_alpha_figure(
     for ax, (metric, label) in zip(axes, panels):
         lines = LINES
         if significance is not None:
-            alphas, low, median, high, n_random = null_series(
+            alphas, low, median, high, p_alphas, n_random = null_series(
                 significance, metric, ambiguity, score_kind
             )
             ax.fill_between(
@@ -105,6 +116,26 @@ def plot_alpha_figure(
                 linewidth=2,
                 label=name,
             )
+            if significance is not None and direction == "probe":
+                # An asterisk at each significant point, on the side away
+                # from the random median.
+                for a, v, m, p in zip(alphas, values, median, p_alphas):
+                    if not p < alpha_level:
+                        continue
+                    above = v >= m
+                    ax.annotate(
+                        "*",
+                        (a, v),
+                        xytext=(0, 6 if above else -6),
+                        textcoords="offset points",
+                        ha="center",
+                        va="bottom" if above else "top",
+                        annotation_clip=False,
+                        fontsize=14,
+                        fontweight="bold",
+                        color=color,
+                    )
+        ax.margins(y=0.08)
         ax.axvline(0, color="#9ca3af", linewidth=0.8, linestyle=":")
         ax.set_title(label, loc="left", fontsize=11)
         ax.set_xlabel("Steering α (fraction of ‖h‖)")
@@ -123,8 +154,13 @@ def plot_alpha_figure(
     fig.text(
         0.01,
         0.915,
-        "Score = real − nonce, mean over the categories. "
-        "Steered at the last context token.",
+        f"Score = real − nonce, mean over the categories. Steered at {steer_text}."
+        + (
+            f" * p < {alpha_level} against the random directions (change from"
+            " α = 0, two-sided, corrected over α)."
+            if significance is not None
+            else ""
+        ),
         ha="left",
         va="top",
         fontsize=9,
@@ -144,8 +180,21 @@ def plot_alpha_figure(
     return fig
 
 
-def save_alpha_figure(summary, path, ambiguity, model_name, layer, significance=None):
+def save_alpha_figure(
+    summary,
+    path,
+    ambiguity,
+    model_name,
+    layer,
+    significance=None,
+    steer_text="the last context token",
+):
     fig = plot_alpha_figure(
-        summary, ambiguity, model_name, layer, significance=significance
+        summary,
+        ambiguity,
+        model_name,
+        layer,
+        significance=significance,
+        steer_text=steer_text,
     )
     return save_figure(fig, path)

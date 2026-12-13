@@ -7,17 +7,19 @@ mean raw activation of each item over the training prompt formats (as the
 vector of the probe, so a positive alpha moves towards the typical items.
 
 Steering: at layer L, which is hidden_states[L] (the output of decoder block
-L - 1), at the last context token only (the "The" or "the" before the item):
+L - 1), at one token of the context: by default the last context token (the
+"The" or "the" before the item), or another token (steer_index), for
+example the last token of the target item in the question:
 
     h <- h + alpha * ||h|| * u
 
 ||h|| is the norm of h at that token before the vector is added (as in
 generation_steering.py).
 
-Only the last context token is steered, so the tokens before it do not
-change with the setting. Each context is run once without that token (with
-the KV cache), and then the last token and the item tokens are run once for
-each setting and continuation, in one batch.
+Only one token is steered, so the tokens before it do not change with the
+setting. Each context is run once up to that token (with the KV cache), and
+then the steered token, the rest of the context and the item tokens are run
+once for each setting and continuation, in one batch.
 """
 
 import numpy as np
@@ -108,13 +110,30 @@ def register_last_token_steering(model, layer):
     return hook, handle
 
 
-def suffix_ids(last_id, items, settings, pad_id):
+def steer_token_index(tokenizer, context, end):
+    """Return the index (in the tokens of context) of the last token of
+    context[:end]. The tokens of context[:end] must be the first tokens of
+    context."""
+    head = tokenizer.encode(context[:end], add_special_tokens=False)
+    full = tokenizer.encode(context, add_special_tokens=False)
+    if not head or full[: len(head)] != head:
+        raise ValueError(
+            f"The tokens of {context[:end]!r} are not the first tokens of the context"
+        )
+    return len(head) - 1
+
+
+def suffix_ids(context_tail, items, settings, pad_id):
     """Return the rows of the suffix pass, one row per (setting,
     continuation): (ids (n_rows, length), alphas, direction indices, and the
-    lists row, position and target token of each item token)."""
+    lists row, position and target token of each item token).
+
+    context_tail: the context tokens from the steered token to the end. Each
+    row is context_tail + the item tokens; the steered token is at index 0.
+    """
     n_continuations = len(items)
     n_rows = len(settings) * n_continuations
-    length = 1 + max(len(item) for item in items)
+    length = len(context_tail) + max(len(item) for item in items)
     ids = np.full((n_rows, length), pad_id, dtype=np.int64)
     alphas = np.empty(n_rows)
     direction_index = np.empty(n_rows, dtype=np.int64)
@@ -122,14 +141,14 @@ def suffix_ids(last_id, items, settings, pad_id):
     for s, (index, alpha) in enumerate(settings):
         for c, item_ids in enumerate(items):
             r = s * n_continuations + c
-            tokens = [last_id] + item_ids
+            tokens = list(context_tail) + item_ids
             ids[r, : len(tokens)] = tokens
             alphas[r] = alpha
             direction_index[r] = index
             for j, token in enumerate(item_ids):
-                # The hidden state at index j predicts the token at j + 1.
+                # The hidden state at index p predicts the token at p + 1.
                 rows.append(r)
-                positions.append(j)
+                positions.append(len(context_tail) - 1 + j)
                 targets.append(token)
     return ids, alphas, direction_index, rows, positions, targets
 
@@ -147,9 +166,11 @@ def steered_log_probs(
     """Return (log p, n tokens).
 
     jobs: list of {"context": str, "continuations": [str, ...],
-    "settings": [(direction index, alpha), ...]}. The direction index is a
-    row of directions (n_directions, d), unit vectors. All jobs must have the
-    same numbers of continuations and settings.
+    "settings": [(direction index, alpha), ...]}, and optional "steer_index"
+    (the index of the steered token in the tokens of the context; default
+    the last). The direction index is a row of directions (n_directions, d),
+    unit vectors. All jobs must have the same numbers of continuations and
+    settings.
 
     row_batch_size: the most rows (settings x continuations) in one forward
     pass; None: all rows of a context in one pass.
@@ -193,16 +214,21 @@ def steered_log_probs(
                         tokenizer, job["context"], continuation
                     )
                     items.append(item_ids)
-                start_ids = prefix + context_ids[:-1]
+                steer = job.get("steer_index", len(context_ids) - 1)
+                if not 0 <= steer < len(context_ids):
+                    raise ValueError(f"steer_index {steer} is not in the context")
+                start_ids = prefix + context_ids[:steer]
+                if not start_ids:
+                    raise ValueError("Nothing before the steered token to cache")
                 n_tokens[k] = [len(item) for item in items]
                 ids, alphas, direction_index, rows, positions, targets = suffix_ids(
-                    context_ids[-1], items, job["settings"], pad_id
+                    context_ids[steer:], items, job["settings"], pad_id
                 )
                 rows = np.array(rows)
                 positions = np.array(positions)
                 targets = np.array(targets)
 
-                # The context without its last token: not steered.
+                # The context before the steered token: not steered.
                 hook.clear()
                 start = torch.tensor([start_ids], device=device)
                 start_cache = decoder(input_ids=start, use_cache=True).past_key_values

@@ -116,6 +116,7 @@ def build_page_data(run_dir):
 
     return {
         "title": config["title"],
+        "steerPosition": config.get("steer_position", "last_context"),
         "runId": metadata["run_id"],
         "layer": config["layer"],
         "alphas": alphas,
@@ -204,7 +205,7 @@ pre.prompt { background: var(--surface-1); border: 1px solid var(--border); bord
 </head>
 <body>
 <h1>__TITLE__</h1>
-<p class="subtitle">The few-shot choice of the better example of a category, between the target item and an anchor of its category (the most typical, median and least typical item; both orders). Real = log p(target) &minus; log p(anchor), the mean over the anchors and orders; nonce = the same with the nonce category; score = real &minus; nonce. At layer <span id="layer"></span>, only the last context token (&ldquo;The&rdquo;) is steered: h &larr; h + &alpha;&middot;&#8214;h&#8214;&middot;u. u is the difference-of-means probe of the test category (all items, pooled over the 15 training prompts), also in the nonce trials, or one random unit direction (the control). Run <code id="run-id"></code>.</p>
+<p class="subtitle">The few-shot choice of the better example of a category, between the target item and an anchor of its category (the most typical, median and least typical item; both orders). Real = log p(target) &minus; log p(anchor), the mean over the anchors and orders; nonce = the same with the nonce category; score = real &minus; nonce. At layer <span id="layer"></span>, only <span id="steer-text"></span> is steered: h &larr; h + &alpha;&middot;&#8214;h&#8214;&middot;u. u is the difference-of-means probe of the test category (all items, pooled over the 15 training prompts), also in the nonce trials, or one random unit direction (the control). Run <code id="run-id"></code>.</p>
 
 <div class="filters">
   <label>Score <select id="sel-kind"></select></label>
@@ -454,6 +455,9 @@ function render() {
 
 function init() {
   document.getElementById("layer").textContent = DATA.layer;
+  document.getElementById("steer-text").textContent = DATA.steerPosition === "target_last"
+    ? "the last token of the target item in the question (for example \\u201cchair\\u201d in \\u201c\\u2026the chair or the television?\\u201d)"
+    : "the last context token (\\u201cThe\\u201d)";
   document.getElementById("run-id").textContent = DATA.runId;
   document.getElementById("example-prompt").textContent = DATA.examplePrompt;
   fillOptions("sel-kind", KINDS, KINDS.map(k => DATA.labels.score[k]), "kind");

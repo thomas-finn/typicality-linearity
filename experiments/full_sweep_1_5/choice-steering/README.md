@@ -166,9 +166,32 @@ Exclude core gives nearly the same values (score Spearman with the probe: 0.318 
   - Rises at +0.5: bird, fruit, tool (0.13 / 0.22 / 0.25).
   - Falls at +0.5: sport (0.39 / 0.55 / 0.38), toy, vegetable, furniture, weapon.
 
+### Null region (config_null.yaml)
+
+Run `20261213T121928Z_choice-steering-null-qwen2-5-1-5B` (Colab CUDA, TF32, 76 min; status completed; commit fc54c96). The probe and random_00 agree with the first run (MPS) to 0.001 in all summary values. Figure (replaces the first one): `images/choice_steering_L16.png`, drawn with:
+
+    uv run python scripts/plot_choice_steering_png.py outputs/choice-steering-null/qwen2-5-1-5B/20261213T121928Z_choice-steering-null-qwen2-5-1-5B --out experiments/full_sweep_1_5/choice-steering/images/choice_steering_L16.png
+
+Mean over the categories, include. Probe value, 95% range of the 50 random directions, and p_alphas (corrected over α; the smallest possible p is 0.02):
+
+| Score | Metric | α = −0.5 | α = +0.5 |
+|:-|:-|:-|:-|
+| Score (real − nonce) | Spearman (base 0.479) | 0.320 [0.358, 0.509], p 0.02 | 0.445 [0.384, 0.510], p 0.92 |
+| Score (real − nonce) | Slope (base 0.389) | 0.235 [0.208, 0.459], p 0.18 | 0.309 [0.242, 0.457], p 0.84 |
+| Score (real − nonce) | Mean (base 0.206) | 0.154 [0.109, 0.240], p 0.84 | 0.202 [0.113, 0.235], p 1.0 |
+| Real | Spearman (base 0.363) | 0.134 [0.246, 0.408], p 0.02 | 0.374 [0.263, 0.401], p 1.0 |
+| Nonce | Spearman (base −0.036) | −0.151 [−0.073, 0.000], p 0.02 | 0.044 [−0.061, 0.005], p 0.02 |
+
+- Score Spearman: significant at α = −0.5 only (uncorrected p = 0.02 for α = −0.5 to −0.25). Exclude core: the same (0.319, p_alphas 0.02).
+- Real Spearman: significant at α = −0.5 and −0.375. At α > 0 it is at the top of the null range but not significant.
+- Nonce Spearman: significant at both signs (α ≤ −0.25 and α ≥ +0.25). The probe moves the nonce choice along the test category's typicality more than any random direction.
+- Slope and mean score: not significant at any α.
+- Per category (score Spearman, p_alphas < 0.05 at −0.5): clothing, vehicle, fruit (0.02), bird, vegetable (0.04). No category is significant at +0.5.
+
 ## Interpretation
 
 - Steering against the probe (α < 0) at the answer token reduces how much the choice follows Rosch typicality. The effect is much larger than with a random direction of the same size. So the layer 16 probe direction is used for the choice, at least in the negative direction.
 - Steering along the probe (α > 0) does not make the choice clearly more typical. There is a small rise at small α, mostly in the weak categories (bird, fruit, tool), and then a fall at large α, as with the random direction. A possible reason: at α = 0 the model already uses most of the typicality information, so adding more does not help, while large steps damage the representation.
 - The probe also moves the nonce choice in the direction of the test category's typicality. Thus the direction has typicality information of the category even when the prompt does not name the category. The nonce subtraction removes this part, so the score changes less than the real choice.
-- Limits: one random direction only. The random direction is not neutral: it also lowers the score at large |α|. There is no confidence interval yet. The steps are large (α = 0.125 is about the full typicality range along the probe, see Configuration), so the region near 0 has few points.
+- Null region: against 50 random directions, the fall at α = −0.5 is significant for the score and real Spearman, and the nonce effect is significant at both signs. The rise at α > 0 is not significant. Random directions also lower the score at large |α| (the null median falls from 0.48 to 0.43–0.46), so part of the change at large |α| is not specific to the probe.
+- Limits: there is no confidence interval over items or categories, only the null over directions. The steps are large (α = 0.125 is about the full typicality range along the probe, see Configuration), so the region near 0 has few points.

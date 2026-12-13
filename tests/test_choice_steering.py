@@ -15,6 +15,9 @@ class CharTokenizer:
     def encode(self, text, add_special_tokens=False):
         return [ord(ch) % 200 + 1 for ch in text]
 
+    def decode(self, ids):
+        return "".join(chr(i - 1) for i in ids)
+
 
 def tiny_model():
     import torch
@@ -32,18 +35,21 @@ def tiny_model():
     return Qwen2ForCausalLM(config).eval()
 
 
-def full_pass_log_p(model, ids, n_context, layer, direction, alpha):
-    """log p of ids[n_context:], with h <- h + alpha ||h|| u at index
-    n_context - 1 of hidden_states[layer], in one full forward pass."""
+def full_pass_log_p(model, ids, n_context, layer, direction, alpha, steer=None):
+    """log p of ids[n_context:], with h <- h + alpha ||h|| u at index steer
+    (default n_context - 1) of hidden_states[layer], in one full forward
+    pass."""
     import torch
 
     u = torch.tensor(direction, dtype=torch.float32)
+    if steer is None:
+        steer = n_context - 1
 
     def hook(module, inputs, output):
         hidden = output[0] if isinstance(output, tuple) else output
         hidden = hidden.clone()
-        h = hidden[0, n_context - 1]
-        hidden[0, n_context - 1] = h + alpha * h.norm() * u
+        h = hidden[0, steer]
+        hidden[0, steer] = h + alpha * h.norm() * u
         if isinstance(output, tuple):
             return (hidden, *output[1:])
         return hidden
@@ -288,6 +294,8 @@ def test_run_end_to_end(tmp_path):
     # Five random directions: the null region and p.
     config["n_random_directions"] = 5
     config["row_batch_size"] = 8
+    # A new output directory: the run id has a resolution of one second.
+    config["output_dir"] = str(tmp_path / "out_null")
     run_dir = run(config, config_path, scorer=fake_scorer)
     metadata = json.loads((run_dir / "metadata.json").read_text())
     assert metadata["n_settings"] == 3 + 5 * 2
@@ -418,5 +426,127 @@ def test_score_trials_uses_the_probe_of_each_category(tmp_path, monkeypatch):
                 ids = tokenizer.encode(context + " " + item)
                 expected = full_pass_log_p(
                     model, ids, len(context), 2, direction, alpha
+                )
+                assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)
+
+
+def test_steering_an_earlier_token_matches_a_full_forward_pass():
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    directions = np.stack([random_direction(32, seed=4), random_direction(32, seed=5)])
+    settings = [(0, 0.0), (0, 0.5), (1, -0.25)]
+    context = "Which, the cat or the dog?\nAnswer: The"
+    # Steer the "t" of "cat" (index 15 of the context).
+    jobs = [
+        {
+            "context": context,
+            "continuations": [" cat", " dog"],
+            "settings": settings,
+            "steer_index": context.index("cat") + 2,
+        }
+    ]
+    for row_batch_size in (None, 4):
+        log_p, _ = steered_log_probs(
+            model,
+            tokenizer,
+            jobs,
+            directions,
+            2,
+            "cpu",
+            201,
+            row_batch_size=row_batch_size,
+        )
+        for s, (index, alpha) in enumerate(settings):
+            for c, continuation in enumerate(jobs[0]["continuations"]):
+                ids = [201] + tokenizer.encode(context + continuation)
+                n_context = 1 + len(context)
+                # +1: the prefix token is before the context.
+                expected = full_pass_log_p(
+                    model,
+                    ids,
+                    n_context,
+                    2,
+                    directions[index],
+                    alpha,
+                    steer=1 + jobs[0]["steer_index"],
+                )
+                assert log_p[0, s, c] == pytest.approx(expected, abs=1e-4)
+    assert not np.allclose(log_p[0, 0], log_p[0, 1])
+
+
+def test_steer_token_index():
+    from typicality_linearity.choice_steering import steer_token_index
+
+    tokenizer = CharTokenizer()
+    context = "the cat or the dog?"
+    assert steer_token_index(tokenizer, context, context.index("cat") + 3) == 6
+
+    class MergingTokenizer:
+        """Splits text into "ab" and the other runs of characters; the
+        tokens are the parts. A cut inside "xab" gives the token "xa", which
+        is not the first token "x" of "xab"."""
+
+        def encode(self, text, add_special_tokens=False):
+            return [part for part in text.replace("ab", "|ab|").split("|") if part]
+
+    with pytest.raises(ValueError, match="not the first tokens"):
+        steer_token_index(MergingTokenizer(), "xab", 2)
+
+
+def test_score_trials_steers_the_last_target_token(tmp_path, monkeypatch):
+    from test_choice_typicality import EXAMPLES, SWAPS, rows
+
+    from typicality_linearity import activations
+    from typicality_linearity.choice_steering_experiment import (
+        make_settings,
+        random_matrix,
+        random_names,
+        score_trials,
+    )
+    from typicality_linearity.choice_typicality import make_trials
+
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    monkeypatch.setattr(activations, "choose_device", lambda device: "cpu")
+    monkeypatch.setattr(activations, "load_model", lambda *a: (tokenizer, model))
+    rng = np.random.default_rng(6)
+    probes = rng.normal(size=(2, 32))
+    probes /= np.linalg.norm(probes, axis=1, keepdims=True)
+    path = tmp_path / "d.npz"
+    np.savez(path, categories=np.array(["toy", "bird"]), probe=probes, layer=2)
+    config = {
+        "model": "fake",
+        "device": "cpu",
+        "dtype": "float32",
+        "prefix_token": None,
+        "layer": 2,
+        "directions": {"path": str(path), "random_seed": 0},
+        "n_random_directions": 2,
+        "row_batch_size": 6,
+        "steer_position": "target_last",
+    }
+    all_trials = make_trials(rows(), EXAMPLES, SWAPS, "wugawrar", "question")
+    # Both orders and both conditions.
+    trials = all_trials[:4] + [t for t in all_trials if t["category"] == "bird"][:4]
+    assert {t["order"] for t in trials} == {"target_first", "anchor_first"}
+    settings = make_settings([-0.5, 0.0, 0.5], random_names(config))
+    metadata = {}
+    log_p, _ = score_trials(config, trials, settings, metadata)
+    assert metadata["steer_position"] == "target_last"
+
+    randoms = random_matrix(config, 32)
+    names = {"random_00": randoms[0], "random_01": randoms[1]}
+    for k, trial in enumerate(trials):
+        probe = probes[0 if trial["category"] == "toy" else 1]
+        # Character tokens: the last target token is target_end - 1.
+        steer = trial["target_end"] - 1
+        assert trial["context"][steer] == trial["target"][-1]
+        for s, (name, alpha) in enumerate(settings):
+            direction = probe if name == "probe" else names[name]
+            for c, item in enumerate((trial["target"], trial["anchor"])):
+                context = trial["context"]
+                ids = tokenizer.encode(context + " " + item)
+                expected = full_pass_log_p(
+                    model, ids, len(context), 2, direction, alpha, steer=steer
                 )
                 assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)
