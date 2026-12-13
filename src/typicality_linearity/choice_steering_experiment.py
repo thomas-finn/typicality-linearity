@@ -1,0 +1,744 @@
+"""Steering of the few-shot typicality choice at one layer.
+
+The choice task is the one of choice_typicality_experiment.py (three solved
+examples, then a choice between the target and an anchor; three anchors,
+both orders, the nonce category), with the prompt format of the config.
+
+Two steps:
+
+1. make_directions (no model, the activation cache only): for each category,
+   the unit difference-of-means probe at the steering layer, trained on all
+   items of the category, on the mean raw activation of each item over the
+   training prompt formats (see choice_steering.py). Also one random unit
+   direction (control). Written to `directions.path` (npz and json).
+
+2. run (loads the model): for each trial, the log probabilities of the target
+   and the anchor at each setting. A setting is a direction and an alpha:
+   "probe" (the probe of the test category, also in the nonce trials) at each
+   alpha, and each random direction at each alpha that is not 0 (at alpha 0
+   it is the same as the probe). The vector is added at the last context
+   token only (see choice_steering.py).
+
+Optional keys: `row_batch_size` (the most rows of one context in one forward
+pass; default all), `allow_tf32` (default false), `html_name` and
+`copy_html_to`.
+
+Random directions: `n_random_directions` (default 1) unit directions from a
+standard normal vector, with the seeds directions.random_seed + k. With one,
+it is called "random"; with more, random_00, random_01, ... (random_00 is the
+same direction as "random"). With 2 or more, the random directions give the
+null region of each metric at each alpha (significance.csv).
+
+For each setting:
+
+    real = mean over the anchors and both orders of
+           log p(target) - log p(anchor)
+    nonce = the same with the nonce category, steered in the same way
+    score = real - nonce
+
+Evaluation, for each setting, ambiguity, score kind and metric, in each
+category and the mean over the categories:
+- spearman, pearson: with the Rosch typicality (target_sign x target)
+- slope: the least squares slope of the score on the typicality (nats per
+  unit of typicality)
+- mean: the mean score over the items
+
+Outputs go in `<output_dir>/<run_id>/`:
+- config.yaml, metadata.json, directions.npz, directions.json
+- trials.csv: one row per trial (condition, items, anchor level, order,
+  numbers of tokens, context)
+- log_probs.npz: log_p (n_trials, n_settings, 2: target, anchor), n_tokens,
+  and the direction and alpha of each setting
+- item_scores.npz: real, nonce and score (n_settings, n_items), for each
+  setting (direction, alpha), with alpha 0 also for each random direction
+- items.csv: one row per item and setting of the probe and the first random
+  direction, with real, nonce and score
+- summary.csv: one row per setting, ambiguity, score kind and metric, with
+  the mean over the categories and the value in each category
+- significance.csv (2 or more random directions): one row per ambiguity,
+  score kind, metric, scope (a category or "mean") and alpha, with the probe
+  value, the baseline (alpha 0), quantiles of the random directions, and p
+  and p_alphas (see null_values)
+- <png_name>: the mean over the categories of the score against alpha (see
+  choice_steering_plot.py)
+- <html_name> (optional key): the page with the effect in each category (see
+  choice_steering_page.py). If `copy_html_to` is set, the page is also
+  copied there.
+"""
+
+import csv
+import json
+import shutil
+import traceback
+import warnings
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from typicality_linearity.choice_steering import (
+    category_directions,
+    random_direction,
+    steered_log_probs,
+)
+from typicality_linearity.choice_typicality import (
+    ANCHOR_LEVELS,
+    ORDERS,
+    PROMPT_FORMATS,
+    make_trials,
+    pick_anchors,
+)
+from typicality_linearity.global_pca_experiment import read_rows
+from typicality_linearity.global_probe_experiment import (
+    AMBIGUITY_COLUMNS,
+    keep_mask,
+    metric_value,
+)
+from typicality_linearity.run_metadata import (
+    make_run_id,
+    now_utc,
+    set_seed,
+    start_metadata,
+    write_metadata,
+)
+
+REQUIRED_KEYS = (
+    "experiment",
+    "title",
+    "model",
+    "rosch_csv",
+    "prompt_format",
+    "examples",
+    "swap_examples",
+    "nonce_category",
+    "layer",
+    "alphas",
+    "directions",
+    "ambiguity",
+    "metrics",
+    "target",
+    "target_sign",
+    "device",
+    "dtype",
+    "prefix_token",
+    "seed",
+    "output_dir",
+    "png_name",
+    "copy_png_to",
+)
+DIRECTION_KEYS = (
+    "path",
+    "prompts_csv",
+    "prompt_columns",
+    "layers",
+    "position",
+    "n_groups",
+    "batch_size",
+    "activation_cache_dir",
+    "random_seed",
+)
+METRIC_NAMES = ("spearman", "pearson", "slope", "mean")
+SCORE_KINDS = ("score", "real", "nonce")
+PROBE = "probe"
+RANDOM = "random"
+
+# One row per trial. The log probabilities of all settings are in
+# log_probs.npz, in the order of the trials.
+TRIAL_COLUMNS = (
+    "trial",
+    "condition",
+    "category",
+    "target",
+    "anchor",
+    "anchor_level",
+    "order",
+    "n_tokens_target",
+    "n_tokens_anchor",
+    "context",
+)
+
+
+def load_config(path):
+    with open(path) as f:
+        config = yaml.safe_load(f)
+    missing = [key for key in REQUIRED_KEYS if key not in config]
+    if missing:
+        raise ValueError(f"Config {path} is missing keys: {missing}")
+    missing = [key for key in DIRECTION_KEYS if key not in config["directions"]]
+    if missing:
+        raise ValueError(f"Config {path} directions is missing keys: {missing}")
+    if config["prompt_format"] not in PROMPT_FORMATS:
+        raise ValueError(f"Unknown prompt format {config['prompt_format']!r}")
+    for setting in config["ambiguity"]:
+        if setting not in AMBIGUITY_COLUMNS:
+            raise ValueError(f"Unknown ambiguity {setting!r}")
+    for metric in config["metrics"]:
+        if metric not in METRIC_NAMES:
+            raise ValueError(f"Unknown metric {metric!r}; use one of {METRIC_NAMES}")
+    if 0 not in config["alphas"]:
+        raise ValueError("alphas must contain 0 (the unsteered baseline)")
+    if config["layer"] not in config["directions"]["layers"]:
+        raise ValueError("The steering layer must be in directions.layers")
+    return config
+
+
+def typicality_of(config, rows):
+    return np.array([config["target_sign"] * float(r[config["target"]]) for r in rows])
+
+
+# Step 1: directions
+
+
+def extraction_config(config):
+    """The config for get_activations: the cache key of the activations."""
+    directions = config["directions"]
+    return {
+        "experiment": config["experiment"],
+        "model": config["model"],
+        "dtype": config["dtype"],
+        "device": config["device"],
+        "prefix_token": config["prefix_token"],
+        "layers": directions["layers"],
+        "positions": [directions["position"]],
+        "batch_size": directions["batch_size"],
+        "activation_cache_dir": directions["activation_cache_dir"],
+    }
+
+
+def mean_training_activation(config, metadata):
+    """Return x̄ (n_rows, d_model): the mean raw activation of each row of
+    directions.prompts_csv over the training prompt formats, at the steering
+    layer. From the activation cache only."""
+    from typicality_linearity.activation_source import get_activations
+    from typicality_linearity.raw_pca_experiment import CacheOnly
+
+    directions = config["directions"]
+    extraction = extraction_config(config)
+    model = CacheOnly(extraction, metadata)
+    rows = read_rows(directions["prompts_csv"])
+    layer_index = directions["layers"].index(config["layer"])
+    total = None
+    metadata["activation_sources"] = {}
+    for number, prompt in enumerate(directions["prompt_columns"], 1):
+        extracted, source = get_activations(
+            extraction,
+            model,
+            prompt,
+            [row[prompt] for row in rows],
+            [row["item_text"] for row in rows],
+        )
+        metadata["activation_sources"][prompt] = source
+        values = np.asarray(
+            extracted.activations[directions["position"]][:, layer_index],
+            dtype=np.float64,
+        )
+        total = values if total is None else total + values
+        del extracted
+        print(f"[{number}/{len(directions['prompt_columns'])}] {prompt}", flush=True)
+    return rows, total / len(directions["prompt_columns"])
+
+
+def direction_summary(categories, vectors, norms, random):
+    """Return the facts of the directions for directions.json."""
+    cosine = vectors @ vectors.T
+    return {
+        "categories": list(categories),
+        "difference_norm": {c: float(n) for c, n in zip(categories, norms)},
+        "cosine_between_categories": {
+            a: {b: float(cosine[i, j]) for j, b in enumerate(categories)}
+            for i, a in enumerate(categories)
+        },
+        "cosine_with_random": {
+            c: float(v @ random) for c, v in zip(categories, vectors)
+        },
+    }
+
+
+def make_directions(config, config_path, activations=mean_training_activation):
+    """Write directions.npz and directions.json to directions.path. Return
+    the path of the npz. activations(config, metadata) returns (rows, x̄)."""
+    directions = config["directions"]
+    metadata = {"config_path": str(config_path), "created_at": now_utc()}
+    rows, x = activations(config, metadata)
+    categories = [r["category"] for r in rows]
+    found = category_directions(
+        x, categories, typicality_of(config, rows), directions["n_groups"]
+    )
+    names = list(found)
+    vectors = np.stack([found[c][0] for c in names])
+    norms = np.array([found[c][1] for c in names])
+    random = random_direction(x.shape[1], directions["random_seed"])
+
+    path = Path(directions["path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        path,
+        categories=np.array(names),
+        probe=vectors,
+        random=random,
+        layer=np.array(config["layer"]),
+    )
+    summary = direction_summary(names, vectors, norms, random)
+    summary.update(
+        {
+            "layer": config["layer"],
+            "model": config["model"],
+            "position": directions["position"],
+            "prompt_columns": directions["prompt_columns"],
+            "n_groups": directions["n_groups"],
+            "n_items": len(rows),
+            "random_seed": directions["random_seed"],
+            **metadata,
+        }
+    )
+    with open(path.with_suffix(".json"), "w") as f:
+        json.dump(summary, f, indent=2)
+    return path
+
+
+def load_directions(config):
+    """Return {category: unit probe} from directions.path."""
+    path = Path(config["directions"]["path"])
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} does not exist. Make it first with "
+            "scripts/make_choice_steering_directions.py"
+        )
+    data = np.load(path)
+    if int(data["layer"]) != config["layer"]:
+        raise ValueError(f"{path} is for layer {int(data['layer'])}")
+    return {str(c): v for c, v in zip(data["categories"], data["probe"])}
+
+
+def n_random_directions(config):
+    return int(config.get("n_random_directions", 1))
+
+
+def random_names(config):
+    """The names of the random directions: "random" if there is one (the
+    first runs), else random_00, random_01, ..."""
+    n = n_random_directions(config)
+    if n < 1:
+        raise ValueError("n_random_directions must be 1 or more")
+    if n == 1:
+        return [RANDOM]
+    return [f"{RANDOM}_{k:02d}" for k in range(n)]
+
+
+def random_matrix(config, d_model):
+    """The random unit directions (n_random, d_model). Direction k has the
+    seed directions.random_seed + k, so direction 0 is the same as in a run
+    with one random direction."""
+    seed = config["directions"]["random_seed"]
+    return np.stack(
+        [
+            random_direction(d_model, seed + k)
+            for k in range(n_random_directions(config))
+        ]
+    )
+
+
+def is_random(direction):
+    return direction.startswith(RANDOM)
+
+
+# Step 2: steering
+
+
+def make_settings(alphas, randoms=(RANDOM,)):
+    """Return [(direction name, alpha)]: the probe at each alpha, then each
+    random direction at each alpha that is not 0 (at alpha 0 all directions
+    are the same)."""
+    settings = [(PROBE, float(a)) for a in alphas]
+    for name in randoms:
+        settings += [(name, float(a)) for a in alphas if a != 0]
+    return settings
+
+
+def score_trials(config, trials, settings, metadata):
+    """Return (log p (n_trials, n_settings, 2), n tokens (n_trials, 2)).
+    The last axis is (target, anchor)."""
+    from typicality_linearity.activations import (
+        choose_device,
+        load_model,
+        prefix_token_id,
+    )
+
+    probes = load_directions(config)
+    categories = list(probes)
+    d_model = len(probes[categories[0]])
+    randoms = random_names(config)
+    # Rows: the probes in the order of categories, then the random directions.
+    directions = np.vstack(
+        [np.stack([probes[c] for c in categories]), random_matrix(config, d_model)]
+    )
+    random_index = {name: len(categories) + k for k, name in enumerate(randoms)}
+    device = choose_device(config["device"])
+    metadata["device"] = device
+    if config.get("allow_tf32", False):
+        import torch
+
+        # TF32 matrix products on NVIDIA GPUs: faster, about 3 significant
+        # digits. The same for all settings of the run.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    metadata["allow_tf32"] = bool(config.get("allow_tf32", False))
+    tokenizer, model = load_model(config["model"], device, config["dtype"])
+    jobs = []
+    for trial in trials:
+        probe_index = categories.index(trial["category"])
+        job_settings = []
+        for name, alpha in settings:
+            index = probe_index if name == PROBE else random_index[name]
+            job_settings.append((index, alpha))
+        jobs.append(
+            {
+                "context": trial["context"],
+                "continuations": [" " + trial["target"], " " + trial["anchor"]],
+                "settings": job_settings,
+            }
+        )
+    return steered_log_probs(
+        model,
+        tokenizer,
+        jobs,
+        directions,
+        config["layer"],
+        device,
+        prefix_token_id(tokenizer, config["prefix_token"]),
+        row_batch_size=config.get("row_batch_size"),
+    )
+
+
+def setting_score_arrays(trials, log_p, n_items):
+    """Return {"real", "nonce", "score"}: arrays (n_settings, n_items), the
+    same as item_scores for each setting (the mean over the anchor levels and
+    orders; a self comparison counts as 0)."""
+    n_comparisons = len(ANCHOR_LEVELS) * len(ORDERS)
+    target_index = np.array([t["target_index"] for t in trials])
+    difference = log_p[:, :, 0] - log_p[:, :, 1]
+    result = {}
+    for condition in ("real", "nonce"):
+        inside = np.array([t["condition"] == condition for t in trials])
+        sums = np.zeros((log_p.shape[1], n_items))
+        np.add.at(sums.T, target_index[inside], difference[inside])
+        result[condition] = sums / n_comparisons
+    result["score"] = result["real"] - result["nonce"]
+    return result
+
+
+def setting_scores(trials, log_p, settings, n_items):
+    """Return {(direction, alpha): {kind: array (n_items,)}}. At alpha 0,
+    each random direction has the scores of the probe at alpha 0."""
+    arrays = setting_score_arrays(trials, log_p, n_items)
+    result = {}
+    for s, setting in enumerate(settings):
+        result[setting] = {kind: arrays[kind][s] for kind in SCORE_KINDS}
+    zero = result[(PROBE, 0.0)]
+    for name in dict.fromkeys(d for d, _ in settings if is_random(d)):
+        result[(name, 0.0)] = zero
+    return result
+
+
+def slope(scores, typicality):
+    """Least squares slope of scores on typicality."""
+    t = typicality - typicality.mean()
+    if len(t) < 2 or np.all(t == 0):
+        return float("nan")
+    return float(t @ (scores - scores.mean()) / (t @ t))
+
+
+def metric_of(metric, scores, typicality):
+    if metric == "slope":
+        return slope(scores, typicality)
+    if metric == "mean":
+        return float(np.mean(scores))
+    # n_groups is only used by the Wilcoxon AUC.
+    return metric_value(metric, scores, typicality, 2)
+
+
+def summary_rows(scores_by_setting, typicality, categories, keep_by_ambiguity, metrics):
+    category_names = list(dict.fromkeys(categories.tolist()))
+    rows = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for (direction, alpha), scores in sorted(scores_by_setting.items()):
+            for ambiguity, keep in keep_by_ambiguity.items():
+                for kind in SCORE_KINDS:
+                    for metric in metrics:
+                        values = {}
+                        for category in category_names:
+                            inside = keep & (categories == category)
+                            values[category] = metric_of(
+                                metric, scores[kind][inside], typicality[inside]
+                            )
+                        row = {
+                            "direction": direction,
+                            "alpha": alpha,
+                            "ambiguity": ambiguity,
+                            "score_kind": kind,
+                            "metric": metric,
+                            "n_items": int(keep.sum()),
+                            "mean_over_categories": float(
+                                np.nanmean(list(values.values()))
+                            ),
+                        }
+                        row.update(values)
+                        rows.append(row)
+    return rows
+
+
+# The null region of the random directions
+
+
+NULL_QUANTILES = {"q025": 0.025, "q050": 0.05, "q500": 0.5, "q950": 0.95, "q975": 0.975}
+
+
+def summary_table(summary, column):
+    """Return {(ambiguity, kind, metric): {direction: {alpha: value}}}."""
+    table = {}
+    for row in summary:
+        key = (row["ambiguity"], row["score_kind"], row["metric"])
+        by_alpha = table.setdefault(key, {}).setdefault(row["direction"], {})
+        by_alpha[float(row["alpha"])] = float(row[column])
+    return table
+
+
+def null_values(probe, randoms, alphas):
+    """Return the null statistics of one scope.
+
+    probe: {alpha: value}. randoms: list of {alpha: value}, one per random
+    direction. At alpha 0 all are the same (the baseline b).
+
+    Two-sided, on the change from b: p at alpha is (1 + the number of random
+    directions with |r - b| >= |probe - b|) / (1 + n). p_alphas uses, for each
+    random direction, its largest |r - b| over the alphas (corrected over the
+    alphas).
+    """
+    base = probe[0.0]
+    observed = np.array([probe[a] for a in alphas])
+    null = np.array([[r[a] for a in alphas] for r in randoms])
+    change = np.abs(observed - base)
+    null_change = np.abs(null - base)
+    largest = null_change.max(axis=1)
+    n = len(randoms)
+    result = []
+    for k, alpha in enumerate(alphas):
+        row = {"alpha": alpha, "observed": observed[k], "baseline": base}
+        for name, q in NULL_QUANTILES.items():
+            row[f"null_{name}"] = float(np.quantile(null[:, k], q))
+        if alpha == 0:
+            row["p"] = float("nan")
+            row["p_alphas"] = float("nan")
+        else:
+            row["p"] = float((1 + np.sum(null_change[:, k] >= change[k])) / (1 + n))
+            row["p_alphas"] = float((1 + np.sum(largest >= change[k])) / (1 + n))
+        result.append(row)
+    return result
+
+
+def significance_rows(summary, alphas, categories):
+    """One row per ambiguity, score kind, metric, scope (a category or
+    "mean") and alpha: the probe value, the baseline, the quantiles of the
+    random directions and p, p_alphas (see null_values)."""
+    rows = []
+    scopes = list(categories) + ["mean"]
+    tables = {
+        scope: summary_table(
+            summary, "mean_over_categories" if scope == "mean" else scope
+        )
+        for scope in scopes
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for scope in scopes:
+            for (ambiguity, kind, metric), by_direction in tables[scope].items():
+                randoms = [v for d, v in by_direction.items() if is_random(d)]
+                for row in null_values(by_direction[PROBE], randoms, alphas):
+                    rows.append(
+                        {
+                            "ambiguity": ambiguity,
+                            "score_kind": kind,
+                            "metric": metric,
+                            "scope": scope,
+                            "n_random": len(randoms),
+                            **row,
+                        }
+                    )
+    return rows
+
+
+def write_csv(rows, columns, path):
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(
+            f, fieldnames=columns, quoting=csv.QUOTE_ALL, extrasaction="ignore"
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def run(config, config_path, scorer=score_trials, categories_subset=None):
+    """scorer(config, trials, settings, metadata) returns (log p, n tokens)
+    (tests pass a fake one). categories_subset: run only these categories
+    (a short test run)."""
+    from typicality_linearity.choice_steering_page import write_html
+    from typicality_linearity.choice_steering_plot import save_alpha_figure
+
+    run_id = make_run_id(config["experiment"])
+    run_dir = Path(config["output_dir"]) / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    with open(run_dir / "config.yaml", "w") as f:
+        yaml.safe_dump(config, f, sort_keys=False)
+
+    metadata = start_metadata(run_id, config, config_path, run_dir)
+    metadata["device"] = None
+    metadata["categories_subset"] = categories_subset
+    write_metadata(metadata, run_dir / "metadata.json")
+
+    try:
+        set_seed(config["seed"])
+        directions_path = Path(config["directions"]["path"])
+        if directions_path.exists():
+            shutil.copy(directions_path, run_dir / "directions.npz")
+            if directions_path.with_suffix(".json").exists():
+                shutil.copy(
+                    directions_path.with_suffix(".json"), run_dir / "directions.json"
+                )
+        rows = read_rows(config["rosch_csv"])
+        if categories_subset:
+            unknown = set(categories_subset) - {r["category"] for r in rows}
+            if unknown:
+                raise ValueError(f"Unknown categories {sorted(unknown)}")
+            rows = [r for r in rows if r["category"] in categories_subset]
+        categories = np.array([r["category"] for r in rows])
+        category_names = list(dict.fromkeys(categories.tolist()))
+        metadata["anchors"] = {
+            c: {level: row["item_text"] for level, row in pick_anchors(rows, c).items()}
+            for c in category_names
+        }
+        trials = make_trials(
+            rows,
+            config["examples"],
+            config["swap_examples"],
+            config["nonce_category"],
+            config["prompt_format"],
+        )
+        randoms = random_names(config)
+        settings = make_settings(config["alphas"], randoms)
+        metadata["n_trials"] = len(trials)
+        metadata["n_settings"] = len(settings)
+        metadata["random_directions"] = {
+            name: config["directions"]["random_seed"] + k
+            for k, name in enumerate(randoms)
+        }
+        metadata["example_prompts"] = {}
+        for trial in trials:
+            key = f"{trial['category']} {trial['condition']}"
+            metadata["example_prompts"].setdefault(key, trial["context"])
+        write_metadata(metadata, run_dir / "metadata.json")
+
+        log_p, n_tokens = scorer(config, trials, settings, metadata)
+
+        # All log probabilities: one array. trials.csv has one row per trial.
+        np.savez_compressed(
+            run_dir / "log_probs.npz",
+            log_p=log_p.astype(np.float32),
+            n_tokens=n_tokens,
+            direction=np.array([d for d, _ in settings]),
+            alpha=np.array([a for _, a in settings]),
+        )
+        trial_rows = [
+            dict(
+                trial,
+                trial=k,
+                n_tokens_target=int(n_tokens[k, 0]),
+                n_tokens_anchor=int(n_tokens[k, 1]),
+            )
+            for k, trial in enumerate(trials)
+        ]
+        write_csv(trial_rows, TRIAL_COLUMNS, run_dir / "trials.csv")
+
+        scores_by_setting = setting_scores(trials, log_p, settings, len(rows))
+        typicality = typicality_of(config, rows)
+        np.savez_compressed(
+            run_dir / "item_scores.npz",
+            direction=np.array([d for d, _ in scores_by_setting]),
+            alpha=np.array([a for _, a in scores_by_setting]),
+            **{
+                kind: np.stack([s[kind] for s in scores_by_setting.values()])
+                for kind in SCORE_KINDS
+            },
+        )
+        # items.csv: the probe and the first random direction only.
+        item_rows = []
+        for (direction, alpha), scores in sorted(scores_by_setting.items()):
+            if direction not in (PROBE, randoms[0]):
+                continue
+            for i, r in enumerate(rows):
+                item_rows.append(
+                    {
+                        "direction": direction,
+                        "alpha": alpha,
+                        "item": r["item"],
+                        "item_text": r["item_text"],
+                        "category": r["category"],
+                        "rating": r["rating"],
+                        "typicality": typicality[i],
+                        "is_ambiguous_core": r["is_ambiguous_core"],
+                        "real": scores["real"][i],
+                        "nonce": scores["nonce"][i],
+                        "score": scores["score"][i],
+                    }
+                )
+        write_csv(item_rows, list(item_rows[0]), run_dir / "items.csv")
+
+        keep_by_ambiguity = {a: keep_mask(rows, a) for a in config["ambiguity"]}
+        summary = summary_rows(
+            scores_by_setting,
+            typicality,
+            categories,
+            keep_by_ambiguity,
+            list(config["metrics"]),
+        )
+        write_csv(summary, list(summary[0]), run_dir / "summary.csv")
+        significance = None
+        if len(randoms) > 1:
+            alphas = sorted(float(a) for a in config["alphas"])
+            significance = significance_rows(summary, alphas, category_names)
+            write_csv(significance, list(significance[0]), run_dir / "significance.csv")
+
+        png_path = save_alpha_figure(
+            summary,
+            run_dir / config["png_name"],
+            ambiguity=config["ambiguity"][0],
+            model_name=config["model"].split("/")[-1],
+            layer=config["layer"],
+            significance=significance,
+        )
+        if config["copy_png_to"] is not None:
+            copy_dir = Path(config["copy_png_to"])
+            copy_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy(png_path, copy_dir / config["png_name"])
+            metadata["png_copy"] = str(copy_dir / config["png_name"])
+        # The page reads the files of the run folder, so the status must be
+        # written first.
+        metadata["status"] = "completed"
+        write_metadata(metadata, run_dir / "metadata.json")
+        if config.get("html_name"):
+            html_path = write_html(run_dir, run_dir / config["html_name"])
+            if config.get("copy_html_to") is not None:
+                copy_dir = Path(config["copy_html_to"])
+                copy_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy(html_path, copy_dir / config["html_name"])
+                metadata["html_copy"] = str(copy_dir / config["html_name"])
+    except BaseException:
+        metadata["status"] = "failed"
+        metadata["error"] = traceback.format_exc()
+        metadata["finished_at"] = now_utc()
+        write_metadata(metadata, run_dir / "metadata.json")
+        raise
+
+    metadata["status"] = "completed"
+    metadata["finished_at"] = now_utc()
+    write_metadata(metadata, run_dir / "metadata.json")
+    return run_dir

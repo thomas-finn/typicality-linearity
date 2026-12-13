@@ -1,0 +1,76 @@
+experiment: choice-steering-qwen2-5-1-5B
+title: "Steering the few-shot typicality choice (question format) at layer 16 along the category probe: Qwen2.5-1.5B"
+model: Qwen/Qwen2.5-1.5B
+# The 565 rated Rosch items (see ../choice/config.yaml).
+rosch_csv: data/processed/rosch/rosch_prompts.csv
+# "question": "Question: Which is a better example of CATEGORY, the A or
+# the B?\nAnswer: The A." (see choice_typicality.py).
+prompt_format: question
+# The three solved examples, in this order. The answers are first, second,
+# first.
+examples:
+  - {category: fruit, first: orange, second: tomato, answer: orange}
+  - {category: weapon, first: stick, second: gun, answer: gun}
+  - {category: vegetable, first: pea, second: kale, answer: pea}
+# When the test category is the category of an example, that example is
+# replaced (in the same place) by its swap. The answer is in the same
+# position as in the example it replaces.
+swap_examples:
+  fruit: {category: bird, first: robin, second: penguin, answer: robin}
+  weapon: {category: clothing, first: necklace, second: shirt, answer: shirt}
+  vegetable: {category: vehicle, first: truck, second: wheelbarrow, answer: truck}
+nonce_category: wugawrar
+# Steering: h <- h + alpha * ||h|| * u at hidden_states[layer], at the last
+# context token ("The") only. The nonce trials are steered with the
+# direction of the test category.
+layer: 16
+alphas: [-0.5, -0.375, -0.25, -0.125, 0.0, 0.125, 0.25, 0.375, 0.5]
+# The probe of each category: difference of means (most typical third minus
+# least typical third) of all items of the category (no item removed), on
+# the mean raw activation of each item over the 15 training prompts, at
+# the period token (as the in-sample probe of ../eval_prompts/). The extra
+# keys are the cache key of the activations (as ../eval_prompts/).
+directions:
+  path: outputs/choice-steering/directions/qwen2-5-1-5B_L16_pooled_include.npz
+  prompts_csv: data/processed/rosch/rosch_prompts.csv
+  prompt_columns:
+    - rosch_example
+    - rosch_neg
+    - rosch_simple
+    - rosch_fav
+    - rosch_story_1
+    - rosch_story_2
+    - rosch_story_neg
+    - rosch_typ_frame_1
+    - rosch_typ_frame_2
+    - rosch_typ_frame_3
+    - rosch_hedge_1
+    - rosch_hedge_2
+    - rosch_hedge_3
+    - rosch_cat_first_1
+    - rosch_cat_first_2
+  layers: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+  position: period
+  n_groups: 3
+  batch_size: 16
+  activation_cache_dir: outputs/activation_cache_full
+  # The control: one random unit direction for all categories, at each
+  # alpha that is not 0.
+  random_seed: 0
+# Evaluation (the ambiguity settings remove items from the evaluation only).
+ambiguity: [include, exclude_core]
+metrics: [spearman, pearson, slope, mean]
+target: rating_zscore
+target_sign: -1
+device: auto
+dtype: float32
+prefix_token: "<|endoftext|>"
+seed: 0
+output_dir: outputs/choice-steering/qwen2-5-1-5B
+png_name: choice_steering_L16.png
+# A copy of the figure goes here. null: no copy.
+copy_png_to: experiments/full_sweep_1_5/choice-steering/images
+# The page with the effect in each category (see choice_steering_page.py).
+html_name: choice_steering.html
+# A copy of the page goes here (in .gitignore). null: no copy.
+copy_html_to: experiments/full_sweep_1_5/choice-steering

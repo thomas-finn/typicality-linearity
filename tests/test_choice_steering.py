@@ -1,0 +1,422 @@
+import numpy as np
+import pytest
+
+from typicality_linearity.choice_steering import (
+    category_directions,
+    probe_direction,
+    random_direction,
+    steered_log_probs,
+)
+
+
+class CharTokenizer:
+    pad_token_id = 0
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(ch) % 200 + 1 for ch in text]
+
+
+def tiny_model():
+    import torch
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    torch.manual_seed(0)
+    config = Qwen2Config(
+        vocab_size=202,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=3,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    return Qwen2ForCausalLM(config).eval()
+
+
+def full_pass_log_p(model, ids, n_context, layer, direction, alpha):
+    """log p of ids[n_context:], with h <- h + alpha ||h|| u at index
+    n_context - 1 of hidden_states[layer], in one full forward pass."""
+    import torch
+
+    u = torch.tensor(direction, dtype=torch.float32)
+
+    def hook(module, inputs, output):
+        hidden = output[0] if isinstance(output, tuple) else output
+        hidden = hidden.clone()
+        h = hidden[0, n_context - 1]
+        hidden[0, n_context - 1] = h + alpha * h.norm() * u
+        if isinstance(output, tuple):
+            return (hidden, *output[1:])
+        return hidden
+
+    handle = model.model.layers[layer - 1].register_forward_hook(hook)
+    try:
+        with torch.no_grad():
+            logits = model(torch.tensor([ids])).logits[0]
+    finally:
+        handle.remove()
+    token_log_p = torch.log_softmax(logits, dim=-1)
+    return sum(token_log_p[p - 1, ids[p]].item() for p in range(n_context, len(ids)))
+
+
+def test_steered_log_probs_match_a_full_forward_pass():
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    directions = np.stack([random_direction(32, seed=1), random_direction(32, seed=2)])
+    settings = [(0, 0.0), (0, 0.5), (1, -0.25)]
+    jobs = [
+        {
+            "context": "Answer: The",
+            "continuations": [" ab", " c"],
+            "settings": settings,
+        },
+        {
+            "context": "xy The",
+            "continuations": [" dog", " longer"],
+            "settings": settings,
+        },
+    ]
+    log_p, n_tokens = steered_log_probs(
+        model, tokenizer, jobs, directions, 2, "cpu", 201
+    )
+    assert log_p.shape == (2, 3, 2)
+    assert n_tokens.tolist() == [[3, 2], [4, 7]]
+    # Rows in chunks give the same values (4 rows: one chunk has 2 settings,
+    # the other 1; 1 row: each row alone).
+    for row_batch_size in (4, 1):
+        chunked, _ = steered_log_probs(
+            model,
+            tokenizer,
+            jobs,
+            directions,
+            2,
+            "cpu",
+            201,
+            row_batch_size=row_batch_size,
+        )
+        assert np.allclose(chunked, log_p, atol=1e-5)
+    for k, job in enumerate(jobs):
+        for s, (index, alpha) in enumerate(job["settings"]):
+            direction = directions[index]
+            for c, continuation in enumerate(job["continuations"]):
+                ids = [201] + tokenizer.encode(job["context"] + continuation)
+                n_context = 1 + len(job["context"])
+                expected = full_pass_log_p(model, ids, n_context, 2, direction, alpha)
+                assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)
+    # Steering changes the result.
+    assert not np.allclose(log_p[:, 0], log_p[:, 1])
+
+
+def test_probe_direction_points_to_the_typical_items():
+    rng = np.random.default_rng(0)
+    typicality = np.arange(9.0)
+    axis = np.zeros(5)
+    axis[2] = 1.0
+    x = rng.normal(scale=0.01, size=(9, 5)) + typicality[:, None] * axis
+    direction, norm = probe_direction(x, typicality, 3)
+    assert np.linalg.norm(direction) == pytest.approx(1.0)
+    assert direction[2] > 0.99
+    assert norm == pytest.approx(6.0, abs=0.1)
+
+    directions = category_directions(
+        np.vstack([x, -x]), ["a"] * 9 + ["b"] * 9, np.tile(typicality, 2), 3
+    )
+    assert directions["a"][0][2] > 0.99
+    assert directions["b"][0][2] < -0.99
+
+
+def test_random_direction_is_unit_and_fixed_by_seed():
+    a = random_direction(16, seed=0)
+    assert np.linalg.norm(a) == pytest.approx(1.0)
+    assert np.allclose(a, random_direction(16, seed=0))
+    assert not np.allclose(a, random_direction(16, seed=1))
+
+
+def test_question_prompt_format():
+    from typicality_linearity.choice_typicality import choice_context
+
+    examples = [
+        {"category": "fruit", "first": "orange", "second": "tomato", "answer": "orange"}
+    ]
+    context = choice_context(examples, "chair", "television", "furniture", "question")
+    assert context == (
+        "Question: Which is a better example of a fruit, the orange or the tomato?\n"
+        "Answer: The orange.\n"
+        "Question: Which is a better example of furniture, the chair or the "
+        "television?\nAnswer: The"
+    )
+
+
+def test_run_end_to_end(tmp_path):
+    import csv
+    import json
+
+    import yaml
+    from test_choice_typicality import EXAMPLES, SWAPS, rows, write_rows
+
+    from typicality_linearity.choice_steering_experiment import (
+        load_config,
+        make_directions,
+        make_settings,
+        run,
+    )
+
+    data = rows()
+    path = tmp_path / "rosch.csv"
+    write_rows(path, data)
+    config = {
+        "experiment": "test-choice-steering",
+        "title": "Test",
+        "model": "fake",
+        "rosch_csv": str(path),
+        "prompt_format": "question",
+        "examples": EXAMPLES,
+        "swap_examples": SWAPS,
+        "nonce_category": "wugawrar",
+        "layer": 2,
+        "alphas": [-0.5, 0.0, 0.5],
+        "directions": {
+            "path": str(tmp_path / "dirs" / "d.npz"),
+            "prompts_csv": str(path),
+            "prompt_columns": ["p"],
+            "layers": [0, 1, 2],
+            "position": "period",
+            "n_groups": 3,
+            "batch_size": 2,
+            "activation_cache_dir": str(tmp_path / "cache"),
+            "random_seed": 0,
+        },
+        "ambiguity": ["include", "exclude_core"],
+        "metrics": ["spearman", "pearson", "slope", "mean"],
+        "target": "rating_zscore",
+        "target_sign": -1,
+        "device": "cpu",
+        "dtype": "float32",
+        "prefix_token": None,
+        "seed": 0,
+        "output_dir": str(tmp_path / "out"),
+        "png_name": "steer.png",
+        "copy_png_to": str(tmp_path / "copy"),
+        "html_name": "steer.html",
+        "copy_html_to": str(tmp_path / "copy"),
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    config = load_config(config_path)
+
+    # Fake activations: typicality along axis 0.
+    def activations(config, metadata):
+        typicality = -np.array([float(r["rating_zscore"]) for r in data])
+        x = np.zeros((len(data), 8))
+        x[:, 0] = typicality
+        x[:, 1] = np.arange(len(data)) % 2
+        return data, x
+
+    make_directions(config, config_path, activations=activations)
+    summary = json.loads((tmp_path / "dirs" / "d.json").read_text())
+    assert summary["categories"] == ["toy", "bird"]
+
+    settings = make_settings(config["alphas"])
+    assert settings == [
+        ("probe", -0.5),
+        ("probe", 0.0),
+        ("probe", 0.5),
+        ("random", -0.5),
+        ("random", 0.5),
+    ]
+    typicality = {r["item_text"]: -float(r["rating_zscore"]) for r in data}
+
+    def fake_scorer(config, trials, settings, metadata):
+        # log p(item) = (1 + alpha) * typicality for the probe, typicality
+        # for the random direction; 0 in the nonce trials.
+        log_p = np.zeros((len(trials), len(settings), 2))
+        for k, t in enumerate(trials):
+            if t["condition"] != "real":
+                continue
+            for s, (direction, alpha) in enumerate(settings):
+                gain = 1 + alpha if direction == "probe" else 1.0
+                log_p[k, s, 0] = gain * typicality[t["target"]]
+                log_p[k, s, 1] = gain * typicality[t["anchor"]]
+        return log_p, np.ones((len(trials), 2), dtype=int)
+
+    run_dir = run(config, config_path, scorer=fake_scorer)
+    with open(run_dir / "summary.csv") as f:
+        summary = list(csv.DictReader(f))
+    # 3 probe + 3 random settings, 2 ambiguity, 3 kinds, 4 metrics.
+    assert len(summary) == 6 * 2 * 3 * 4
+    slope = {
+        (r["direction"], float(r["alpha"])): float(r["mean_over_categories"])
+        for r in summary
+        if r["metric"] == "slope"
+        and r["ambiguity"] == "include"
+        and r["score_kind"] == "score"
+    }
+    # The score is linear in the gain: the slope grows with alpha for the
+    # probe (gain 0.5, 1, 1.5) and does not change for the random direction.
+    assert slope[("probe", -0.5)] < slope[("probe", 0.0)] < slope[("probe", 0.5)]
+    assert slope[("probe", 0.5)] == pytest.approx(3 * slope[("probe", -0.5)])
+    assert slope[("random", -0.5)] == pytest.approx(slope[("probe", 0.0)])
+    assert slope[("random", 0.0)] == pytest.approx(slope[("probe", 0.0)])
+    metadata = json.loads((run_dir / "metadata.json").read_text())
+    assert metadata["status"] == "completed"
+    assert (run_dir / "directions.npz").exists()
+    assert (tmp_path / "copy" / "steer.png").read_bytes()[:4] == b"\x89PNG"
+    with open(run_dir / "trials.csv") as f:
+        assert len(list(csv.DictReader(f))) == metadata["n_trials"]
+    log_probs = np.load(run_dir / "log_probs.npz")
+    assert log_probs["log_p"].shape == (metadata["n_trials"], len(settings), 2)
+    assert not (run_dir / "significance.csv").exists()
+
+    # The page: every setting and scope has values.
+    import re
+
+    from typicality_linearity.choice_steering_page import build_page_data
+
+    data = build_page_data(run_dir)
+    assert data["alphas"] == [-0.5, 0.0, 0.5]
+    assert data["categories"] == ["toy", "bird"]
+    spearman = data["stats"]["include"]["score"]["spearman"]
+    for direction in ("probe", "random"):
+        for scope in ("toy", "bird", "mean"):
+            assert None not in spearman[direction][scope]
+    assert all(x is not None for x in data["scores"]["random"])
+    page = (tmp_path / "copy" / "steer.html").read_text()
+    found = re.search(
+        r'id="page-data" type="application/json">(.*?)</script>', page, re.DOTALL
+    )
+    json.loads(found.group(1), parse_constant=lambda name: pytest.fail(name))
+
+    # Five random directions: the null region and p.
+    config["n_random_directions"] = 5
+    config["row_batch_size"] = 8
+    run_dir = run(config, config_path, scorer=fake_scorer)
+    metadata = json.loads((run_dir / "metadata.json").read_text())
+    assert metadata["n_settings"] == 3 + 5 * 2
+    assert metadata["random_directions"]["random_04"] == 4
+    with open(run_dir / "significance.csv") as f:
+        significance = list(csv.DictReader(f))
+    by_alpha = {
+        float(r["alpha"]): r
+        for r in significance
+        if r["scope"] == "mean"
+        and r["metric"] == "slope"
+        and r["ambiguity"] == "include"
+        and r["score_kind"] == "score"
+    }
+    # The random directions do not change the score: their range is the
+    # baseline, and the probe change is larger than all of them.
+    assert float(by_alpha[0.5]["null_q025"]) == pytest.approx(
+        float(by_alpha[0.5]["baseline"])
+    )
+    assert float(by_alpha[0.5]["p"]) == pytest.approx(1 / 6)
+    assert float(by_alpha[0.5]["p_alphas"]) == pytest.approx(1 / 6)
+    assert by_alpha[0.0]["p"] == "nan"
+    data = build_page_data(run_dir)
+    assert data["nRandom"] == 5
+    assert data["randomName"] == "random_00"
+    null = data["null"]["include"]["score"]["slope"]["mean"]
+    assert null["pAlphas"][2] == pytest.approx(1 / 6, abs=1e-4)
+    assert (tmp_path / "copy" / "steer.png").exists()
+
+
+def test_setting_score_arrays_match_item_scores():
+    from test_choice_typicality import EXAMPLES, SWAPS, rows
+
+    from typicality_linearity.choice_steering_experiment import setting_score_arrays
+    from typicality_linearity.choice_typicality import item_scores, make_trials
+
+    data = rows()
+    trials = make_trials(data, EXAMPLES, SWAPS, "wugawrar", "question")
+    rng = np.random.default_rng(0)
+    log_p = rng.normal(size=(len(trials), 3, 2))
+    arrays = setting_score_arrays(trials, log_p, len(data))
+    for s in range(3):
+        steered = [
+            dict(t, log_p_target=log_p[k, s, 0], log_p_anchor=log_p[k, s, 1])
+            for k, t in enumerate(trials)
+        ]
+        expected = item_scores(steered, len(data))
+        for kind in ("real", "nonce", "score"):
+            assert np.allclose(arrays[kind][s], expected[kind])
+
+
+def test_null_values_two_sided_and_corrected():
+    from typicality_linearity.choice_steering_experiment import null_values
+
+    alphas = [-0.5, 0.0, 0.5]
+    probe = {-0.5: 0.2, 0.0: 0.5, 0.5: 0.6}
+    # Changes of the random directions from 0.5: (0.05, 0.4), (0.25, 0),
+    # (0.1, 0.1).
+    randoms = [
+        {-0.5: 0.45, 0.0: 0.5, 0.5: 0.9},
+        {-0.5: 0.75, 0.0: 0.5, 0.5: 0.5},
+        {-0.5: 0.4, 0.0: 0.5, 0.5: 0.6},
+    ]
+    rows = {r["alpha"]: r for r in null_values(probe, randoms, alphas)}
+    # alpha -0.5: probe change 0.3; no random change >= 0.3 at -0.5.
+    assert rows[-0.5]["p"] == pytest.approx(1 / 4)
+    # Largest changes over alpha: 0.4, 0.25, 0.1; one is >= 0.3.
+    assert rows[-0.5]["p_alphas"] == pytest.approx(2 / 4)
+    # alpha 0.5: probe change 0.1; 0.4 and 0.1 are >= 0.1.
+    assert rows[0.5]["p"] == pytest.approx(3 / 4)
+    assert np.isnan(rows[0.0]["p"])
+
+
+def test_score_trials_uses_the_probe_of_each_category(tmp_path, monkeypatch):
+    """score_trials with a tiny model: each setting has the probe of the
+    trial's category or the right random direction."""
+    from test_choice_typicality import EXAMPLES, SWAPS, rows
+
+    from typicality_linearity import activations
+    from typicality_linearity.choice_steering_experiment import (
+        make_settings,
+        random_matrix,
+        random_names,
+        score_trials,
+    )
+    from typicality_linearity.choice_typicality import make_trials
+
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    monkeypatch.setattr(activations, "choose_device", lambda device: "cpu")
+    monkeypatch.setattr(activations, "load_model", lambda *a: (tokenizer, model))
+    rng = np.random.default_rng(3)
+    probes = rng.normal(size=(2, 32))
+    probes /= np.linalg.norm(probes, axis=1, keepdims=True)
+    path = tmp_path / "d.npz"
+    np.savez(path, categories=np.array(["toy", "bird"]), probe=probes, layer=2)
+    config = {
+        "model": "fake",
+        "device": "cpu",
+        "dtype": "float32",
+        "prefix_token": None,
+        "layer": 2,
+        "directions": {"path": str(path), "random_seed": 0},
+        "n_random_directions": 2,
+        "row_batch_size": 5,
+    }
+    data = rows()
+    trials = make_trials(data, EXAMPLES, SWAPS, "wugawrar", "question")[:4]
+    trials += [
+        t
+        for t in make_trials(data, EXAMPLES, SWAPS, "wugawrar", "question")
+        if t["category"] == "bird"
+    ][:4]
+    settings = make_settings([-0.5, 0.0, 0.5], random_names(config))
+    metadata = {}
+    log_p, _ = score_trials(config, trials, settings, metadata)
+    assert log_p.shape == (8, 3 + 2 * 2, 2)
+    assert metadata["allow_tf32"] is False
+
+    randoms = random_matrix(config, 32)
+    names = {"random_00": randoms[0], "random_01": randoms[1]}
+    for k, trial in enumerate(trials):
+        probe = probes[0 if trial["category"] == "toy" else 1]
+        for s, (name, alpha) in enumerate(settings):
+            direction = probe if name == "probe" else names[name]
+            for c, item in enumerate((trial["target"], trial["anchor"])):
+                context = trial["context"]
+                ids = tokenizer.encode(context + " " + item)
+                expected = full_pass_log_p(
+                    model, ids, len(context), 2, direction, alpha
+                )
+                assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)

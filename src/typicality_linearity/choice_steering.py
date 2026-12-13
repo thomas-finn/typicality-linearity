@@ -1,0 +1,251 @@
+"""Steering of the few-shot typicality choice.
+
+Directions: for each category, the difference-of-means probe on all items of
+the category (most typical third minus least typical third), trained on the
+mean raw activation of each item over the training prompt formats (as the
+"in_sample" probe of eval_prompt_experiment.py). The direction is the unit
+vector of the probe, so a positive alpha moves towards the typical items.
+
+Steering: at layer L, which is hidden_states[L] (the output of decoder block
+L - 1), at the last context token only (the "The" or "the" before the item):
+
+    h <- h + alpha * ||h|| * u
+
+||h|| is the norm of h at that token before the vector is added (as in
+generation_steering.py).
+
+Only the last context token is steered, so the tokens before it do not
+change with the setting. Each context is run once without that token (with
+the KV cache), and then the last token and the item tokens are run once for
+each setting and continuation, in one batch.
+"""
+
+import numpy as np
+
+from typicality_linearity.choice_typicality import continuation_ids
+from typicality_linearity.probes import extreme_groups
+
+
+def unit(vector):
+    vector = np.asarray(vector, dtype=np.float64)
+    norm = np.linalg.norm(vector)
+    if norm == 0 or not np.isfinite(norm):
+        raise ValueError("Cannot normalise the vector")
+    return vector / norm
+
+
+def probe_direction(x, typicality, n_groups):
+    """Return (unit direction, norm of the difference of means).
+
+    x: (n_items, d) activations of one category. typicality: higher is more
+    typical. The probe is the mean of the most typical third minus the mean
+    of the least typical third.
+    """
+    least, most = extreme_groups(typicality, n_groups)
+    difference = x[most].mean(axis=0) - x[least].mean(axis=0)
+    return unit(difference), float(np.linalg.norm(difference))
+
+
+def category_directions(x, categories, typicality, n_groups):
+    """Return {category: (unit direction, norm)} from x (n_items, d)."""
+    categories = np.asarray(categories)
+    result = {}
+    for category in dict.fromkeys(categories.tolist()):
+        rows = categories == category
+        result[category] = probe_direction(x[rows], typicality[rows], n_groups)
+    return result
+
+
+def random_direction(d_model, seed):
+    """A unit direction from a standard normal vector."""
+    rng = np.random.default_rng(seed)
+    return unit(rng.standard_normal(d_model))
+
+
+class LastTokenSteeringHook:
+    """Forward hook on a decoder block. When active, adds
+    alpha_r * ||h_r|| * u_r to position 0 of each row r of the hidden states.
+    """
+
+    def __init__(self):
+        self.alphas = None
+        self.directions = None
+
+    def set(self, alphas, directions):
+        """alphas: tensor (rows,). directions: tensor (rows, d)."""
+        self.alphas = alphas
+        self.directions = directions
+
+    def clear(self):
+        self.alphas = None
+        self.directions = None
+
+    def __call__(self, module, inputs, output):
+        if self.alphas is None:
+            return output
+        hidden = output[0] if isinstance(output, tuple) else output
+        if hidden.shape[0] != self.alphas.shape[0]:
+            raise ValueError("The steering rows do not match the batch")
+        first = hidden[:, 0]
+        norms = first.norm(dim=-1, keepdim=True)
+        added = self.alphas.to(hidden.dtype)[:, None] * norms
+        added = added * self.directions.to(hidden.dtype)
+        hidden = hidden.clone()
+        hidden[:, 0] = first + added
+        if isinstance(output, tuple):
+            return (hidden, *output[1:])
+        return hidden
+
+
+def register_last_token_steering(model, layer):
+    """Add a LastTokenSteeringHook at hidden_states[layer]. Return (hook,
+    handle). Call handle.remove() at the end."""
+    blocks = model.model.layers
+    if layer < 1 or layer > len(blocks):
+        raise ValueError(f"Steering layer {layer} is not in 1..{len(blocks)}")
+    hook = LastTokenSteeringHook()
+    handle = blocks[layer - 1].register_forward_hook(hook)
+    return hook, handle
+
+
+def suffix_ids(last_id, items, settings, pad_id):
+    """Return the rows of the suffix pass, one row per (setting,
+    continuation): (ids (n_rows, length), alphas, direction indices, and the
+    lists row, position and target token of each item token)."""
+    n_continuations = len(items)
+    n_rows = len(settings) * n_continuations
+    length = 1 + max(len(item) for item in items)
+    ids = np.full((n_rows, length), pad_id, dtype=np.int64)
+    alphas = np.empty(n_rows)
+    direction_index = np.empty(n_rows, dtype=np.int64)
+    rows, positions, targets = [], [], []
+    for s, (index, alpha) in enumerate(settings):
+        for c, item_ids in enumerate(items):
+            r = s * n_continuations + c
+            tokens = [last_id] + item_ids
+            ids[r, : len(tokens)] = tokens
+            alphas[r] = alpha
+            direction_index[r] = index
+            for j, token in enumerate(item_ids):
+                # The hidden state at index j predicts the token at j + 1.
+                rows.append(r)
+                positions.append(j)
+                targets.append(token)
+    return ids, alphas, direction_index, rows, positions, targets
+
+
+def steered_log_probs(
+    model,
+    tokenizer,
+    jobs,
+    directions,
+    layer,
+    device,
+    prefix_id,
+    row_batch_size=None,
+):
+    """Return (log p, n tokens).
+
+    jobs: list of {"context": str, "continuations": [str, ...],
+    "settings": [(direction index, alpha), ...]}. The direction index is a
+    row of directions (n_directions, d), unit vectors. All jobs must have the
+    same numbers of continuations and settings.
+
+    row_batch_size: the most rows (settings x continuations) in one forward
+    pass; None: all rows of a context in one pass.
+
+    log p: array (n_jobs, n_settings, n_continuations), the sum over the
+    continuation tokens of the log probability of each token, with the
+    setting applied at the last context token. n tokens: array (n_jobs,
+    n_continuations).
+    """
+    import copy
+
+    import torch
+    from tqdm import tqdm
+
+    n_settings = len(jobs[0]["settings"])
+    n_continuations = len(jobs[0]["continuations"])
+    n_rows = n_settings * n_continuations
+    chunk = n_rows if row_batch_size is None else int(row_batch_size)
+    if chunk < 1:
+        raise ValueError("row_batch_size must be 1 or more")
+    log_p = np.empty((len(jobs), n_settings, n_continuations))
+    n_tokens = np.empty((len(jobs), n_continuations), dtype=int)
+    decoder = model.base_model
+    head = model.get_output_embeddings()
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    prefix = [] if prefix_id is None else [prefix_id]
+    direction_matrix = torch.as_tensor(
+        np.asarray(directions), dtype=torch.float32, device=device
+    )
+    hook, handle = register_last_token_steering(model, layer)
+    try:
+        with torch.no_grad():
+            for k, job in enumerate(tqdm(jobs, desc="contexts", unit="context")):
+                if len(job["settings"]) != n_settings:
+                    raise ValueError("All jobs need the same number of settings")
+                if len(job["continuations"]) != n_continuations:
+                    raise ValueError("All jobs need the same number of continuations")
+                items = []
+                for continuation in job["continuations"]:
+                    context_ids, item_ids = continuation_ids(
+                        tokenizer, job["context"], continuation
+                    )
+                    items.append(item_ids)
+                start_ids = prefix + context_ids[:-1]
+                n_tokens[k] = [len(item) for item in items]
+                ids, alphas, direction_index, rows, positions, targets = suffix_ids(
+                    context_ids[-1], items, job["settings"], pad_id
+                )
+                rows = np.array(rows)
+                positions = np.array(positions)
+                targets = np.array(targets)
+
+                # The context without its last token: not steered.
+                hook.clear()
+                start = torch.tensor([start_ids], device=device)
+                start_cache = decoder(input_ids=start, use_cache=True).past_key_values
+
+                sums = np.zeros(n_rows)
+                for first in range(0, n_rows, chunk):
+                    last = min(first + chunk, n_rows)
+                    size = last - first
+                    # A fresh copy: the pass adds the suffix to the cache.
+                    cache = copy.deepcopy(start_cache)
+                    cache.batch_repeat_interleave(size)
+                    # Padding is after the real tokens; with the causal mask
+                    # it does not change them.
+                    mask = torch.ones(
+                        (size, len(start_ids) + ids.shape[1]),
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    index = torch.as_tensor(direction_index[first:last], device=device)
+                    hook.set(
+                        torch.as_tensor(
+                            alphas[first:last], dtype=torch.float32, device=device
+                        ),
+                        direction_matrix[index],
+                    )
+                    hidden = decoder(
+                        input_ids=torch.as_tensor(ids[first:last], device=device),
+                        attention_mask=mask,
+                        past_key_values=cache,
+                    ).last_hidden_state
+                    hook.clear()
+                    del cache
+
+                    inside = (rows >= first) & (rows < last)
+                    rows_t = torch.as_tensor(rows[inside] - first, device=device)
+                    positions_t = torch.as_tensor(positions[inside], device=device)
+                    targets_t = torch.as_tensor(targets[inside], device=device)
+                    logits = head(hidden[rows_t, positions_t]).float()
+                    token_log_p = torch.log_softmax(logits, dim=-1)
+                    picked = token_log_p[torch.arange(len(targets_t)), targets_t]
+                    np.add.at(sums, rows[inside], picked.cpu().numpy())
+                log_p[k] = sums.reshape(n_settings, n_continuations)
+    finally:
+        hook.clear()
+        handle.remove()
+    return log_p, n_tokens
