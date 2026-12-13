@@ -66,8 +66,9 @@ n_random_directions: 50
 # one forward pass. The KV cache of the rows is about 4 GB in float32.
 row_batch_size: 1024
 # true: TF32 matrix products on the GPU (faster, about 3 significant
-# digits). false: full float32, as the first run.
-allow_tf32: false
+# digits). The probe and all random directions use the same setting.
+# false: full float32, as the first run.
+allow_tf32: true
 # Evaluation (the ambiguity settings remove items from the evaluation only).
 ambiguity: [include, exclude_core]
 metrics: [spearman, pearson, slope, mean]

@@ -111,7 +111,7 @@ The first run has one random direction, and it is not neutral (see Result). For 
 - Random directions: seeds 0 to 49 (`directions.random_seed` + k). Seed 0 is the random direction of the first run, so there are 49 new directions. They are made at run time from the seed (d = 1536), and are not in the directions file.
 - The run also does the probe and seed 0 again (4% of the cost). Thus all values of the null and the probe come from the same run and hardware (the first run was on MPS; this one is on a CUDA GPU).
 - Settings: 9 probe + 50 × 8 random = 409. Each context has 818 rows (409 settings × target and anchor), all in one forward pass (`row_batch_size: 1024`; the KV cache of the rows is about 4 GB).
-- `allow_tf32: false`: full float32, as the first run. With `true` the run is faster on an A100 (TF32 matrix products, about 3 significant digits).
+- `allow_tf32: true`: TF32 matrix products on the GPU (faster, about 3 significant digits). The weights and activations stay float32. The probe and the random directions of this run use the same setting, so the comparison is not affected; the values can differ a little from the first run (MPS, full float32), for example in the third digit.
 
 Null statistics (`significance.csv`), for each ambiguity, score kind, metric, scope (a category or the mean) and α:
 
@@ -135,7 +135,7 @@ Locally (same code, about 20 h on the Mac; not recommended):
 
     uv run python scripts/run_choice_steering.py experiments/full_sweep_1_5/choice-steering/config_null.yaml
 
-Time estimate (not measured): 6,660 contexts, each one pass of the context and one pass of 818 short rows. A100, float32: about 1–1.5 h; with `allow_tf32: true`, about 20–40 min. An L4 is about 3 times slower.
+Time estimate (not measured): 6,660 contexts, each one pass of the context and one pass of 818 short rows. A100 with `allow_tf32: true` (the setting): about 20–40 min; full float32: about 1–1.5 h. An L4 is about 3 times slower.
 
 ## Result
 
