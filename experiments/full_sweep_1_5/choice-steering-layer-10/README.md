@@ -1,0 +1,44 @@
+# Steering the target item with small steps along an item-token probe at layer 10: Qwen2.5-1.5B
+
+## Question
+
+`../choice-steering-item-small-steps/` steered the last token of the target item at layer 16 along a leave-one-out probe fitted at that token, with α from −0.15 to 0.15. The mean score rose with α in 9 of 10 categories, at the edge of the random-direction band (directional measure p = 0.06). Is the effect the same, larger or absent at layer 10, earlier in the network? In `../loo-probe/` and `../general-probe/`, in-category typicality is readable from about layer 8, and the pooled probes peak at layers 11 to 14.
+
+## Dataset
+
+The same as `../choice-steering/`: the 565 rated Rosch items in 10 categories (`data/processed/rosch/rosch_prompts.csv`) and the nonce category "wugawrar".
+
+## Configuration
+
+`config.yaml`. All settings are the same as `../choice-steering-item-small-steps/config.yaml`, except the layer:
+
+- Layer 10 (`hidden_states[10]`, the output of block 9): the item-token probes are fitted at layer 10, and the steering is at layer 10.
+- Steered token, probe (`probe_source: item_token_loo`, leave one out, from the 6 real trials of each item), nonce trials, α (−0.15, −0.07, −0.03, −0.01, 0, 0.01, 0.03, 0.07, 0.15 of ‖h‖), 50 random directions (seeds 0 to 49), `allow_tf32: true`: unchanged.
+- The period probes (`directions.path`) are the layer 10 probes, used only for the cosine check in `metadata.json`. Made from the activation cache (no model) with:
+
+      uv run python scripts/make_choice_steering_directions.py experiments/full_sweep_1_5/choice-steering-layer-10/config.yaml
+
+  Output: `outputs/choice-steering/directions/qwen2-5-1-5B_L10_pooled_include.npz` (and `.json`). This file is not in git.
+
+Note: ‖h‖ and the typicality range along the probe are different at layer 10. α is a fraction of ‖h‖ at layer 10. `metadata.json` (`item_token_probe_checks`) gives the range as a fraction of ‖h‖ for each category; at layer 16 it was 0.21 to 0.34, so α = 0.15 was about half a range.
+
+Read-outs: as `../choice-steering-item-small-steps/`. Main read-out: the mean score by category (`scripts/plot_choice_steering_png.py --per-category mean`) and the directional measure (Δ(+α) − Δ(−α))/2 against the random directions.
+
+## Command
+
+1. Copy the layer 10 directions file to Google Drive: `outputs/choice-steering/directions/qwen2-5-1-5B_L10_pooled_include.npz` and `.json` to `MyDrive/typicality-linearity/outputs/choice-steering/directions/`.
+2. On Colab (a GPU with 15 GB or more), after cloning or pulling the branch with this code to `/content/typicality-linearity`:
+
+       bash /content/typicality-linearity/scripts/colab_run_choice_steering.sh experiments/full_sweep_1_5/choice-steering-layer-10/config.yaml
+
+The run directory goes to `outputs/choice-steering-layer-10/qwen2-5-1-5B/<run_id>/` and is copied to `MyDrive/typicality-linearity/outputs/choice-steering-layer-10/qwen2-5-1-5B/`, with the log `choice-steering-layer-10.log`.
+
+Time estimate: about 40 min on Colab, as `../choice-steering-item-small-steps/` (38 min). The forward passes from layer 10 are the same length as from layer 16.
+
+## Result
+
+Not run.
+
+## Interpretation
+
+Not run.
