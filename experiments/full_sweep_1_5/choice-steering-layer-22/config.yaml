@@ -40,7 +40,8 @@ steer_position: target_last
 # item_directions.npz in the run directory.
 probe_source: item_token_loo
 layer: 22
-# About 0.25, 0.75, 1.75 and 3.75 typicality ranges (geometric steps).
+# Geometric steps. About 0.03, 0.1, 0.2 and 0.5 typicality ranges, if the
+# range at the item token is about 0.32 of ||h|| (estimate, see README.md).
 alphas: [-0.15, -0.07, -0.03, -0.01, 0.0, 0.01, 0.03, 0.07, 0.15]
 # The period-token probes of ../choice-steering/. Not used for steering with
 # probe_source item_token_loo: only for the check of the cosine between the
