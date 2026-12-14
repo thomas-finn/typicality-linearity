@@ -22,6 +22,8 @@ The same as `../choice-steering/`: the 565 rated Rosch items in 10 categories (`
 
 Note: ‖h‖ and the typicality range along the probe are different at layer 22. α is a fraction of ‖h‖ at layer 22. `metadata.json` (`item_token_probe_checks`) gives the range as a fraction of ‖h‖ for each category; at layer 16 it was 0.21 to 0.34, so α = 0.15 was about half a range.
 
+Check of the α range before the run (activation cache only, no model). At the period token, ‖h‖ is 41, 54 and 105 at layers 10, 16 and 22, but the typicality range along the in-category probe grows with it: the range is 0.058, 0.061 and 0.065 of ‖h‖ (mean over categories). At layer 16, the range at the item token was 4.9 times the range at the period token (0.21 to 0.34 of ‖h‖). With the same factor, the estimate at layer 22 is about 0.32 of ‖h‖, so α = 0.01 to 0.15 is about 0.03 to 0.47 ranges (layer 16: 0.04 to 0.53). Dimension 1421 has about 0.55 of ‖h‖ at all three layers, so it does not change the scale of α at layer 22 more than at layer 16. Thus the α values are not changed. `item_token_probe_checks` in `metadata.json` gives the measured range at the item token.
+
 Read-outs: as `../choice-steering-item-small-steps/`. Main read-out: the mean score by category (`scripts/plot_choice_steering_png.py --per-category mean`) and the directional measure (Δ(+α) − Δ(−α))/2 against the random directions.
 
 ## Command
