@@ -286,7 +286,8 @@ def plot_category_figure(
         ax.axvline(0, color="#9ca3af", linewidth=0.8, linestyle=":")
         ax.axhline(0, color="#d1d5db", linewidth=0.8)
         ax.set_title(category.capitalize(), loc="left", fontsize=11)
-        ax.set_xticks([-0.5, -0.25, 0, 0.25, 0.5])
+        largest = max(abs(a) for a in alphas)
+        ax.set_xticks([-largest, -largest / 2, 0, largest / 2, largest])
         ax.tick_params(labelsize=8)
         if k // n_columns == n_rows - 1:
             ax.set_xlabel("Steering α (fraction of ‖h‖)", fontsize=9)

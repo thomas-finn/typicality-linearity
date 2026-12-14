@@ -715,3 +715,37 @@ def test_score_trials_with_item_token_loo_probes(tmp_path, monkeypatch):
                     model, ids, len(t["context"]), 2, direction, alpha, steer=steer
                 )
                 assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)
+
+
+def test_one_sided_rows():
+    from typicality_linearity.choice_steering_experiment import one_sided_rows
+
+    # Two categories of 2 items; the probe raises the score with alpha in
+    # category a only; random directions do nothing, except random_01, which
+    # raises category b more than the probe.
+    categories = ["a", "a", "b", "b"]
+    direction, alpha, score = [], [], []
+    for name in ["probe", "random_00", "random_01", "random_02"]:
+        for a in (-0.1, 0.0, 0.1):
+            if name != "probe" and a == 0:
+                continue
+            gain = {"probe": (5.0, 0.0), "random_01": (0.0, 9.0)}.get(name, (0.0, 0.0))
+            direction.append(name)
+            alpha.append(a)
+            score.append([gain[0] * a] * 2 + [gain[1] * a] * 2)
+    item_scores = {
+        "direction": np.array(direction),
+        "alpha": np.array(alpha),
+        "score": np.array(score),
+    }
+    rows = {r["scope"]: r for r in one_sided_rows(item_scores, categories)}
+    assert rows["a"]["p_alphas"] == pytest.approx(1 / 4)
+    assert rows["a"]["antisym_0.1"] == pytest.approx(0.5)
+    assert rows["a"]["p_antisym_0.1"] == pytest.approx(1 / 4)
+    assert rows["a"]["change_+0.1"] == pytest.approx(0.5)
+    assert rows["a"]["change_-0.1"] == pytest.approx(-0.5)
+    # In b the probe does nothing: all random directions are >= 0 = probe.
+    assert rows["b"]["p_alphas"] == pytest.approx(1.0)
+    # Mean over the categories: probe 0.25, random_01 0.45.
+    assert rows["mean"]["antisym_0.1"] == pytest.approx(0.25)
+    assert rows["mean"]["p_antisym_0.1"] == pytest.approx(2 / 4)

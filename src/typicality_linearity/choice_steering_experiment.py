@@ -555,6 +555,78 @@ def item_token_probes(
     return directions
 
 
+def one_sided_rows(item_scores, categories, kind="score"):
+    """One-sided tests of the mean score against the random directions.
+
+    The prediction: the mean score rises with alpha (sign(alpha) x change
+    from alpha 0 is positive). item_scores: the arrays of item_scores.npz
+    (direction, alpha, and kind: (n_settings, n_items)). categories: the
+    category of each item. For each scope (each category and "mean", the
+    mean over the categories):
+    - p at each alpha that is not 0: (1 + the number of random directions
+      with sign(alpha) x change >= that of the probe) / (1 + n random);
+    - p_alphas: the same with the largest sign(alpha) x change over alpha
+      (corrected over alpha);
+    - antisymmetric at each |alpha|: (value(+alpha) - value(-alpha)) / 2
+      and its one-sided p.
+    Return a list of rows.
+    """
+    direction = np.asarray(item_scores["direction"])
+    alpha = np.asarray(item_scores["alpha"], dtype=float)
+    scores = np.asarray(item_scores[kind])
+    categories = np.asarray(categories)
+    names = ["probe"] + sorted(
+        {str(d) for d in direction if str(d).startswith("random")}
+    )
+    alphas = sorted(a for a in set(alpha.tolist()) if a != 0)
+    magnitudes = sorted({abs(a) for a in alphas if -a in alphas and a > 0})
+    category_names = list(dict.fromkeys(categories.tolist()))
+
+    def column(name, a):
+        found = np.flatnonzero((direction == name) & (alpha == a))
+        if len(found) == 0 and a == 0:
+            found = np.flatnonzero((direction == "probe") & (alpha == 0))
+        return scores[found[0]]
+
+    def p_upper(observed, null):
+        return (1 + int((null >= observed).sum())) / (1 + len(null))
+
+    def value(name, a, scope):
+        values = column(name, a)
+        if scope == "mean":
+            return np.mean([values[categories == c].mean() for c in category_names])
+        return values[categories == scope].mean()
+
+    rows = []
+    for scope in ["mean"] + category_names:
+        signed = {
+            name: np.array(
+                [
+                    np.sign(a) * (value(name, a, scope) - value(name, 0.0, scope))
+                    for a in alphas
+                ]
+            )
+            for name in names
+        }
+        null = np.stack([signed[name] for name in names[1:]])
+        row = {"scope": scope, "n_random": len(names) - 1}
+        for k, a in enumerate(alphas):
+            row[f"change_{a:+g}"] = float(signed["probe"][k] * np.sign(a))
+            row[f"p_{a:+g}"] = p_upper(signed["probe"][k], null[:, k])
+        row["p_alphas"] = p_upper(signed["probe"].max(), null.max(axis=1))
+        for m in magnitudes:
+            anti = {
+                name: (value(name, m, scope) - value(name, -m, scope)) / 2
+                for name in names
+            }
+            row[f"antisym_{m:g}"] = float(anti["probe"])
+            row[f"p_antisym_{m:g}"] = p_upper(
+                anti["probe"], np.array([anti[name] for name in names[1:]])
+            )
+        rows.append(row)
+    return rows
+
+
 def setting_score_arrays(trials, log_p, n_items):
     """Return {"real", "nonce", "score"}: arrays (n_settings, n_items), the
     same as item_scores for each setting (the mean over the anchor levels and
