@@ -21,7 +21,10 @@ Two steps:
 
 Optional keys: `steer_position` ("last_context", the default: the last
 context token; "target_last": the last token of the target item in the last
-choice of the context, also in the nonce trials), `row_batch_size` (the most rows of one context in one forward
+choice of the context, also in the nonce trials), `probe_source`
+("period", the default: the probes of directions.path; "item_token_loo":
+for each target item, a probe fitted at the steered token, leave one out,
+see item_token_probes; needs steer_position target_last), `row_batch_size` (the most rows of one context in one forward
 pass; default all), `allow_tf32` (default false), `html_name` and
 `copy_html_to`.
 
@@ -80,6 +83,7 @@ import yaml
 
 from typicality_linearity.choice_steering import (
     category_directions,
+    probe_direction,
     random_direction,
     steer_token_index,
     steered_log_probs,
@@ -97,6 +101,7 @@ from typicality_linearity.global_probe_experiment import (
     keep_mask,
     metric_value,
 )
+from typicality_linearity.probes import extreme_groups
 from typicality_linearity.run_metadata import (
     make_run_id,
     now_utc,
@@ -144,6 +149,9 @@ METRIC_NAMES = ("spearman", "pearson", "slope", "mean")
 LAST_CONTEXT = "last_context"
 TARGET_LAST = "target_last"
 STEER_POSITIONS = (LAST_CONTEXT, TARGET_LAST)
+PERIOD = "period"
+ITEM_TOKEN_LOO = "item_token_loo"
+PROBE_SOURCES = (PERIOD, ITEM_TOKEN_LOO)
 STEER_TEXT = {
     LAST_CONTEXT: "the last context token",
     TARGET_LAST: "the last token of the target item",
@@ -190,6 +198,12 @@ def load_config(path):
             f"Unknown steer_position {steer_position(config)!r}; "
             f"use one of {STEER_POSITIONS}"
         )
+    if probe_source(config) not in PROBE_SOURCES:
+        raise ValueError(
+            f"Unknown probe_source {probe_source(config)!r}; use one of {PROBE_SOURCES}"
+        )
+    if probe_source(config) == ITEM_TOKEN_LOO and steer_position(config) != TARGET_LAST:
+        raise ValueError("probe_source item_token_loo needs steer_position target_last")
     if 0 not in config["alphas"]:
         raise ValueError("alphas must contain 0 (the unsteered baseline)")
     if config["layer"] not in config["directions"]["layers"]:
@@ -199,6 +213,10 @@ def load_config(path):
 
 def steer_position(config):
     return config.get("steer_position", LAST_CONTEXT)
+
+
+def probe_source(config):
+    return config.get("probe_source", PERIOD)
 
 
 def typicality_of(config, rows):
@@ -387,11 +405,6 @@ def score_trials(config, trials, settings, metadata):
     categories = list(probes)
     d_model = len(probes[categories[0]])
     randoms = random_names(config)
-    # Rows: the probes in the order of categories, then the random directions.
-    directions = np.vstack(
-        [np.stack([probes[c] for c in categories]), random_matrix(config, d_model)]
-    )
-    random_index = {name: len(categories) + k for k, name in enumerate(randoms)}
     device = choose_device(config["device"])
     metadata["device"] = device
     if config.get("allow_tf32", False):
@@ -403,10 +416,29 @@ def score_trials(config, trials, settings, metadata):
         torch.backends.cudnn.allow_tf32 = True
     metadata["allow_tf32"] = bool(config.get("allow_tf32", False))
     tokenizer, model = load_model(config["model"], device, config["dtype"])
+    steer_indices = None
+    if steer_position(config) == TARGET_LAST:
+        steer_indices = [
+            steer_token_index(tokenizer, t["context"], t["target_end"]) for t in trials
+        ]
+    # Rows of directions: the probes, then the random directions. With the
+    # period probes, one row per category; with item_token_loo, one row per
+    # item (the trial's target_index).
+    if probe_source(config) == ITEM_TOKEN_LOO:
+        probe_matrix = item_token_probes(
+            config, trials, steer_indices, model, tokenizer, device, probes, metadata
+        )
+    else:
+        probe_matrix = np.stack([probes[c] for c in categories])
+    directions = np.vstack([probe_matrix, random_matrix(config, d_model)])
+    random_index = {name: len(probe_matrix) + k for k, name in enumerate(randoms)}
     jobs = []
     steered_tokens = {}
-    for trial in trials:
-        probe_index = categories.index(trial["category"])
+    for k, trial in enumerate(trials):
+        if probe_source(config) == ITEM_TOKEN_LOO:
+            probe_index = trial["target_index"]
+        else:
+            probe_index = categories.index(trial["category"])
         job_settings = []
         for name, alpha in settings:
             index = probe_index if name == PROBE else random_index[name]
@@ -417,9 +449,7 @@ def score_trials(config, trials, settings, metadata):
             "settings": job_settings,
         }
         if steer_position(config) == TARGET_LAST:
-            job["steer_index"] = steer_token_index(
-                tokenizer, trial["context"], trial["target_end"]
-            )
+            job["steer_index"] = steer_indices[k]
             # One example per category, condition and order.
             key = f"{trial['category']} {trial['condition']} {trial['order']}"
             if key not in steered_tokens:
@@ -440,6 +470,89 @@ def score_trials(config, trials, settings, metadata):
         prefix_token_id(tokenizer, config["prefix_token"]),
         row_batch_size=config.get("row_batch_size"),
     )
+
+
+def item_token_probes(
+    config, trials, steer_indices, model, tokenizer, device, period_probes, metadata
+):
+    """Return (n_items, d) unit probes fitted at the steered token.
+
+    For each item (the rows of rosch_csv that the trials use), the activation
+    at hidden_states[layer] of the steered token (the last token of the
+    target) in its real trials, mean over the anchors and orders. The probe
+    of item i is probe_direction of the other items of its category (leave
+    one out), with directions.n_groups groups. Also adds to metadata the
+    checks of each category, and "item_directions" (arrays; run saves them
+    to item_directions.npz and takes them out of metadata).
+    """
+    from scipy.stats import spearmanr
+
+    from typicality_linearity.activations import prefix_token_id
+    from typicality_linearity.choice_steering import (
+        loo_probe_directions,
+        token_activations,
+    )
+
+    used = {t["category"] for t in trials}
+    rows = [r for r in read_rows(config["rosch_csv"]) if r["category"] in used]
+    for t in trials:
+        if rows[t["target_index"]]["item_text"] != t["target"]:
+            raise ValueError("target_index does not match the rows of rosch_csv")
+    real = [k for k, t in enumerate(trials) if t["condition"] == "real"]
+    acts = token_activations(
+        model,
+        tokenizer,
+        [(trials[k]["context"], steer_indices[k]) for k in real],
+        config["layer"],
+        device,
+        prefix_token_id(tokenizer, config["prefix_token"]),
+        batch_size=config.get("activation_batch_size", 32),
+    )
+    x = np.zeros((len(rows), acts.shape[1]))
+    counts = np.zeros(len(rows))
+    for k, a in zip(real, acts):
+        x[trials[k]["target_index"]] += a
+        counts[trials[k]["target_index"]] += 1
+    if (counts == 0).any():
+        raise ValueError("An item has no real trial")
+    x /= counts[:, None]
+    categories = np.array([r["category"] for r in rows])
+    typicality = typicality_of(config, rows)
+    n_groups = config["directions"]["n_groups"]
+    directions = loo_probe_directions(x, categories, typicality, n_groups)
+
+    checks = {}
+    for c in dict.fromkeys(categories.tolist()):
+        inside = np.flatnonzero(categories == c)
+        projection = np.einsum("ij,ij->i", x[inside], directions[inside])
+        least, most = extreme_groups(typicality[inside], n_groups)
+        # The typicality range along the probe of the category (all items),
+        # as a fraction of the mean norm: the scale of alpha.
+        full = probe_direction(x[inside], typicality[inside], n_groups)[0]
+        span = (x[inside][most] @ full).mean() - (x[inside][least] @ full).mean()
+        mean_direction = directions[inside].mean(axis=0)
+        checks[c] = {
+            "loo_spearman": float(spearmanr(projection, typicality[inside])[0]),
+            "range_over_norm": float(span / np.linalg.norm(x[inside], axis=1).mean()),
+            "mean_cosine_loo_to_mean": float(
+                (
+                    directions[inside]
+                    @ (mean_direction / np.linalg.norm(mean_direction))
+                ).mean()
+            ),
+            "cosine_with_period_probe": (
+                float(full @ period_probes[c]) if c in period_probes else None
+            ),
+        }
+    metadata["item_token_probe_checks"] = checks
+    metadata["item_directions"] = {
+        "directions": directions.astype(np.float32),
+        "activations": x.astype(np.float32),
+        "category": categories,
+        "item_text": np.array([r["item_text"] for r in rows]),
+        "typicality": typicality,
+    }
+    return directions
 
 
 def setting_score_arrays(trials, log_p, n_items):
@@ -670,6 +783,10 @@ def run(config, config_path, scorer=score_trials, categories_subset=None):
         write_metadata(metadata, run_dir / "metadata.json")
 
         log_p, n_tokens = scorer(config, trials, settings, metadata)
+        if "item_directions" in metadata:
+            np.savez_compressed(
+                run_dir / "item_directions.npz", **metadata.pop("item_directions")
+            )
 
         # All log probabilities: one array. trials.csv has one row per trial.
         np.savez_compressed(

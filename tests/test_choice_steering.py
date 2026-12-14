@@ -1,3 +1,5 @@
+import csv
+
 import numpy as np
 import pytest
 
@@ -548,5 +550,168 @@ def test_score_trials_steers_the_last_target_token(tmp_path, monkeypatch):
                 ids = tokenizer.encode(context + " " + item)
                 expected = full_pass_log_p(
                     model, ids, len(context), 2, direction, alpha, steer=steer
+                )
+                assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)
+
+
+def test_category_figure_has_one_panel_per_category(tmp_path):
+    from typicality_linearity.choice_steering_plot import (
+        category_series,
+        save_category_figure,
+    )
+
+    rows = []
+    for scope in ("mean", "toy", "bird", "fruit"):
+        for alpha in (-0.5, 0.0, 0.5):
+            rows.append(
+                {
+                    "metric": "mean",
+                    "ambiguity": "include",
+                    "score_kind": "score",
+                    "scope": scope,
+                    "alpha": str(alpha),
+                    "observed": str(1 + alpha),
+                    "null_q025": str(1 - abs(alpha)),
+                    "null_q500": "1.0",
+                    "null_q975": str(1 + abs(alpha)),
+                    "p_alphas": "nan" if alpha == 0 else "0.02",
+                    "n_random": "5",
+                }
+            )
+    alphas, values, *_, n_random = category_series(rows, "mean", "include", "bird")
+    assert alphas == [-0.5, 0.0, 0.5]
+    assert values == [0.5, 1.0, 1.5]
+    assert n_random == 5
+    path = tmp_path / "by_category.png"
+    save_category_figure(rows, path, "include", "Fake", 2, n_columns=2)
+    assert path.exists() and path.stat().st_size > 0
+
+
+def test_loo_probe_directions_leave_the_item_out():
+    from typicality_linearity.choice_steering import (
+        loo_probe_directions,
+        probe_direction,
+    )
+
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(12, 5))
+    categories = np.array(["a"] * 7 + ["b"] * 5)
+    typicality = rng.normal(size=12)
+    directions = loo_probe_directions(x, categories, typicality, 3)
+    for i in range(12):
+        inside = np.flatnonzero((categories == categories[i]) & (np.arange(12) != i))
+        expected = probe_direction(x[inside], typicality[inside], 3)[0]
+        assert np.allclose(directions[i], expected)
+    # Changing item 0 does not change its own direction.
+    x2 = x.copy()
+    x2[0] += 100.0
+    assert np.allclose(
+        loo_probe_directions(x2, categories, typicality, 3)[0], directions[0]
+    )
+
+
+def test_token_activations_match_a_full_forward_pass():
+    import torch
+
+    from typicality_linearity.choice_steering import token_activations
+
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    sequences = [("the cat or the dog", 6), ("a doll", 5), ("the ox", 3)]
+    acts = token_activations(model, tokenizer, sequences, 2, "cpu", 201, batch_size=2)
+    for (context, index), a in zip(sequences, acts):
+        ids = torch.tensor([[201] + tokenizer.encode(context)])
+        with torch.no_grad():
+            hidden = model(input_ids=ids, output_hidden_states=True).hidden_states[2]
+        assert np.allclose(a, hidden[0, index + 1].numpy(), atol=1e-5)
+
+
+def test_score_trials_with_item_token_loo_probes(tmp_path, monkeypatch):
+    import torch
+    from test_choice_typicality import EXAMPLES, SWAPS, rows
+
+    from typicality_linearity import activations
+    from typicality_linearity.choice_steering import probe_direction
+    from typicality_linearity.choice_steering_experiment import (
+        make_settings,
+        random_matrix,
+        random_names,
+        score_trials,
+    )
+    from typicality_linearity.choice_typicality import make_trials
+
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    monkeypatch.setattr(activations, "choose_device", lambda device: "cpu")
+    monkeypatch.setattr(activations, "load_model", lambda *a: (tokenizer, model))
+    rng = np.random.default_rng(6)
+    probes = rng.normal(size=(2, 32))
+    probes /= np.linalg.norm(probes, axis=1, keepdims=True)
+    path = tmp_path / "d.npz"
+    np.savez(path, categories=np.array(["toy", "bird"]), probe=probes, layer=2)
+    csv_path = tmp_path / "rosch.csv"
+    data = rows()
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(data[0]))
+        writer.writeheader()
+        writer.writerows(data)
+    config = {
+        "model": "fake",
+        "device": "cpu",
+        "dtype": "float32",
+        "prefix_token": None,
+        "layer": 2,
+        "rosch_csv": str(csv_path),
+        "target": "rating_zscore",
+        "target_sign": -1,
+        "directions": {"path": str(path), "random_seed": 0, "n_groups": 3},
+        "n_random_directions": 1,
+        "row_batch_size": 6,
+        "steer_position": "target_last",
+        "probe_source": "item_token_loo",
+    }
+    trials = make_trials(data, EXAMPLES, SWAPS, "wugawrar", "question")
+    settings = make_settings([-0.1, 0.0, 0.1], random_names(config))
+    metadata = {}
+    log_p, _ = score_trials(config, trials, settings, metadata)
+    saved = metadata["item_directions"]
+    assert set(metadata["item_token_probe_checks"]) == {"toy", "bird"}
+
+    # The activations: the steered token (character tokens: target_end - 1)
+    # in the real trials, mean over the trials of the item.
+    x = np.zeros((len(data), 32))
+    counts = np.zeros(len(data))
+    for t in trials:
+        if t["condition"] != "real":
+            continue
+        ids = torch.tensor([tokenizer.encode(t["context"][: t["target_end"]])])
+        with torch.no_grad():
+            hidden = model(input_ids=ids, output_hidden_states=True).hidden_states[2]
+        x[t["target_index"]] += hidden[0, -1].numpy()
+        counts[t["target_index"]] += 1
+    x /= counts[:, None]
+    assert np.allclose(saved["activations"], x, atol=1e-4)
+    typicality = -np.array([float(r["rating_zscore"]) for r in data])
+    categories = np.array([r["category"] for r in data])
+    for i in range(len(data)):
+        inside = np.flatnonzero(
+            (categories == categories[i]) & (np.arange(len(data)) != i)
+        )
+        expected = probe_direction(x[inside], typicality[inside], 3)[0]
+        assert np.allclose(saved["directions"][i], expected, atol=1e-3)
+
+    # Each trial is steered with the probe of its target (real and nonce).
+    random = random_matrix(config, 32)[0]
+    for k in range(0, len(trials), 9):
+        t = trials[k]
+        steer = t["target_end"] - 1
+        for s, (name, alpha) in enumerate(settings):
+            direction = (
+                saved["directions"][t["target_index"]] if name == "probe" else random
+            )
+            for c, item in enumerate((t["target"], t["anchor"])):
+                ids = tokenizer.encode(t["context"] + " " + item)
+                expected = full_pass_log_p(
+                    model, ids, len(t["context"]), 2, direction, alpha, steer=steer
                 )
                 assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)

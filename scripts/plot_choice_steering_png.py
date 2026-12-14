@@ -9,6 +9,9 @@ The run folder (of choice_steering_experiment.py) must contain config.yaml
 and summary.csv. With significance.csv (2 or more random directions), the
 figure has the null region of the random directions and marks the
 significant probe points.
+
+With --per-category METRIC (spearman, pearson, slope or mean), the figure
+has one panel per category for that metric instead (needs significance.csv).
 """
 
 import argparse
@@ -18,7 +21,10 @@ from pathlib import Path
 import yaml
 
 from typicality_linearity.choice_steering_experiment import STEER_TEXT, steer_position
-from typicality_linearity.choice_steering_plot import save_alpha_figure
+from typicality_linearity.choice_steering_plot import (
+    save_alpha_figure,
+    save_category_figure,
+)
 
 
 def read_csv(path):
@@ -31,6 +37,7 @@ def main():
     parser.add_argument("run_dir")
     parser.add_argument("--out", required=True)
     parser.add_argument("--ambiguity", default=None)
+    parser.add_argument("--per-category", default=None, metavar="METRIC")
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
@@ -42,6 +49,20 @@ def main():
         significance = read_csv(run_dir / "significance.csv")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    if args.per_category:
+        if significance is None:
+            raise SystemExit("--per-category needs significance.csv in the run")
+        save_category_figure(
+            significance,
+            out,
+            ambiguity=args.ambiguity or config["ambiguity"][0],
+            model_name=config["model"].split("/")[-1],
+            layer=config["layer"],
+            metric=args.per_category,
+            steer_text=STEER_TEXT[steer_position(config)],
+        )
+        print(f"Wrote {out}")
+        return
     save_alpha_figure(
         summary,
         out,

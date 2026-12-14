@@ -58,6 +58,57 @@ def category_directions(x, categories, typicality, n_groups):
     return result
 
 
+def loo_probe_directions(x, categories, typicality, n_groups):
+    """Return (n_items, d) unit directions: for item i, the probe of its
+    category (probe_direction) fitted on the other items of the category."""
+    categories = np.asarray(categories)
+    result = np.zeros(x.shape, dtype=np.float64)
+    for category in dict.fromkeys(categories.tolist()):
+        rows = np.flatnonzero(categories == category)
+        for i in rows:
+            others = rows[rows != i]
+            result[i] = probe_direction(x[others], typicality[others], n_groups)[0]
+    return result
+
+
+def token_activations(
+    model, tokenizer, sequences, layer, device, prefix_id, batch_size=32
+):
+    """Return (n, d) float32: hidden_states[layer] at one token of each text.
+
+    sequences: list of (context, index); index is a token index in the tokens
+    of context (without the prefix token). Only the tokens up to the index
+    are run (the causal mask makes the later tokens irrelevant).
+    """
+    import torch
+
+    prefix = [] if prefix_id is None else [prefix_id]
+    ids = []
+    for context, index in sequences:
+        tokens = tokenizer.encode(context, add_special_tokens=False)
+        ids.append(prefix + tokens[: index + 1])
+    result = np.zeros((len(ids), model.config.hidden_size), dtype=np.float32)
+    pad_id = getattr(tokenizer, "pad_token_id", None) or 0
+    with torch.no_grad():
+        for start in range(0, len(ids), batch_size):
+            batch = ids[start : start + batch_size]
+            length = max(len(row) for row in batch)
+            input_ids = torch.full((len(batch), length), pad_id, dtype=torch.long)
+            mask = torch.zeros((len(batch), length), dtype=torch.long)
+            for r, row in enumerate(batch):
+                input_ids[r, : len(row)] = torch.tensor(row)
+                mask[r, : len(row)] = 1
+            # Right padding: the real tokens do not see the pads.
+            hidden = model(
+                input_ids=input_ids.to(device),
+                attention_mask=mask.to(device),
+                output_hidden_states=True,
+            ).hidden_states[layer]
+            for r, row in enumerate(batch):
+                result[start + r] = hidden[r, len(row) - 1].float().cpu().numpy()
+    return result
+
+
 def random_direction(d_model, seed):
     """A unit direction from a standard normal vector."""
     rng = np.random.default_rng(seed)
@@ -195,7 +246,7 @@ def steered_log_probs(
     n_tokens = np.empty((len(jobs), n_continuations), dtype=int)
     decoder = model.base_model
     head = model.get_output_embeddings()
-    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    pad_id = getattr(tokenizer, "pad_token_id", None) or 0
     prefix = [] if prefix_id is None else [prefix_id]
     direction_matrix = torch.as_tensor(
         np.asarray(directions), dtype=torch.float32, device=device
