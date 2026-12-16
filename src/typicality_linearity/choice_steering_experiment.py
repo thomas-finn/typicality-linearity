@@ -24,14 +24,18 @@ context token; "target_last": the last token of the target item in the last
 choice of the context, also in the nonce trials), `probe_source`
 ("period", the default: the probes of directions.path; "item_token_loo":
 for each target item, a probe fitted at the steered token, leave one out,
-see item_token_probes; needs steer_position target_last), `row_batch_size` (the most rows of one context in one forward
-pass; default all), `allow_tf32` (default false), `html_name` and
+see item_token_probes; needs steer_position target_last; "period_loo": for
+each target item, the period probe of its category fitted without the
+item, see period_loo_probes; make_directions writes them to directions.path),
+`row_batch_size` (the most rows of one context in one forward pass; default
+all), `allow_tf32` (default false), `html_name` and
 `copy_html_to`.
 
 Random directions: `n_random_directions` (default 1) unit directions from a
 standard normal vector, with the seeds directions.random_seed + k. With one,
 it is called "random"; with more, random_00, random_01, ... (random_00 is the
-same direction as "random"). With 2 or more, the random directions give the
+same direction as "random"). With 0, only the probe is steered (no
+items.csv rows, figure line or page for a random direction). With 2 or more, the random directions give the
 null region of each metric at each alpha (significance.csv).
 
 For each setting:
@@ -83,6 +87,7 @@ import yaml
 
 from typicality_linearity.choice_steering import (
     category_directions,
+    loo_probe_directions,
     probe_direction,
     random_direction,
     steer_token_index,
@@ -151,7 +156,8 @@ TARGET_LAST = "target_last"
 STEER_POSITIONS = (LAST_CONTEXT, TARGET_LAST)
 PERIOD = "period"
 ITEM_TOKEN_LOO = "item_token_loo"
-PROBE_SOURCES = (PERIOD, ITEM_TOKEN_LOO)
+PERIOD_LOO = "period_loo"
+PROBE_SOURCES = (PERIOD, ITEM_TOKEN_LOO, PERIOD_LOO)
 STEER_TEXT = {
     LAST_CONTEXT: "the last context token",
     TARGET_LAST: "the last token of the target item",
@@ -305,17 +311,23 @@ def make_directions(config, config_path, activations=mean_training_activation):
     vectors = np.stack([found[c][0] for c in names])
     norms = np.array([found[c][1] for c in names])
     random = random_direction(x.shape[1], directions["random_seed"])
+    arrays = {
+        "categories": np.array(names),
+        "probe": vectors,
+        "random": random,
+        "layer": np.array(config["layer"]),
+    }
+    loo_summary = None
+    if probe_source(config) == PERIOD_LOO:
+        arrays.update(loo_arrays(config, rows, x))
+        loo_summary = loo_check(arrays, names)
 
     path = Path(directions["path"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        path,
-        categories=np.array(names),
-        probe=vectors,
-        random=random,
-        layer=np.array(config["layer"]),
-    )
+    np.savez(path, **arrays)
     summary = direction_summary(names, vectors, norms, random)
+    if loo_summary is not None:
+        summary["item_probe_cosine_with_category_probe"] = loo_summary
     summary.update(
         {
             "layer": config["layer"],
@@ -331,6 +343,31 @@ def make_directions(config, config_path, activations=mean_training_activation):
     with open(path.with_suffix(".json"), "w") as f:
         json.dump(summary, f, indent=2)
     return path
+
+
+def loo_arrays(config, rows, x):
+    """The leave-one-out period probes: for each row, the probe of its
+    category fitted on the other items (loo_probe_directions)."""
+    categories = np.array([r["category"] for r in rows])
+    item_probe = loo_probe_directions(
+        x, categories, typicality_of(config, rows), config["directions"]["n_groups"]
+    )
+    return {
+        "item_probe": item_probe,
+        "item_category": categories,
+        "item_text": np.array([r["item_text"] for r in rows]),
+    }
+
+
+def loo_check(arrays, names):
+    """Return {category: {mean, min}}: the cosine of the leave-one-out
+    probes of a category with the probe of all its items."""
+    result = {}
+    for k, c in enumerate(names):
+        inside = arrays["item_category"] == c
+        cosine = arrays["item_probe"][inside] @ arrays["probe"][k]
+        result[c] = {"mean": float(cosine.mean()), "min": float(cosine.min())}
+    return result
 
 
 def load_directions(config):
@@ -355,8 +392,10 @@ def random_names(config):
     """The names of the random directions: "random" if there is one (the
     first runs), else random_00, random_01, ..."""
     n = n_random_directions(config)
-    if n < 1:
-        raise ValueError("n_random_directions must be 1 or more")
+    if n < 0:
+        raise ValueError("n_random_directions must be 0 or more")
+    if n == 0:
+        return []
     if n == 1:
         return [RANDOM]
     return [f"{RANDOM}_{k:02d}" for k in range(n)]
@@ -367,6 +406,8 @@ def random_matrix(config, d_model):
     seed directions.random_seed + k, so direction 0 is the same as in a run
     with one random direction."""
     seed = config["directions"]["random_seed"]
+    if n_random_directions(config) == 0:
+        return np.zeros((0, d_model))
     return np.stack(
         [
             random_direction(d_model, seed + k)
@@ -422,12 +463,15 @@ def score_trials(config, trials, settings, metadata):
             steer_token_index(tokenizer, t["context"], t["target_end"]) for t in trials
         ]
     # Rows of directions: the probes, then the random directions. With the
-    # period probes, one row per category; with item_token_loo, one row per
+    # period probes, one row per category; with item_token_loo and
+    # period_loo, one row per
     # item (the trial's target_index).
     if probe_source(config) == ITEM_TOKEN_LOO:
         probe_matrix = item_token_probes(
             config, trials, steer_indices, model, tokenizer, device, probes, metadata
         )
+    elif probe_source(config) == PERIOD_LOO:
+        probe_matrix = period_loo_probes(config, trials)
     else:
         probe_matrix = np.stack([probes[c] for c in categories])
     directions = np.vstack([probe_matrix, random_matrix(config, d_model)])
@@ -435,7 +479,7 @@ def score_trials(config, trials, settings, metadata):
     jobs = []
     steered_tokens = {}
     for k, trial in enumerate(trials):
-        if probe_source(config) == ITEM_TOKEN_LOO:
+        if probe_source(config) in (ITEM_TOKEN_LOO, PERIOD_LOO):
             probe_index = trial["target_index"]
         else:
             probe_index = categories.index(trial["category"])
@@ -472,6 +516,42 @@ def score_trials(config, trials, settings, metadata):
     )
 
 
+def trial_rows(config, trials):
+    """The rows of rosch_csv that target_index of the trials refers to: the
+    rows of the categories of the trials."""
+    used = {t["category"] for t in trials}
+    rows = [r for r in read_rows(config["rosch_csv"]) if r["category"] in used]
+    for t in trials:
+        if rows[t["target_index"]]["item_text"] != t["target"]:
+            raise ValueError("target_index does not match the rows of rosch_csv")
+    return rows
+
+
+def period_loo_probes(config, trials):
+    """Return (n_items, d) unit probes, one per row of trial_rows: the
+    leave-one-out period probe of the item (item_probe of directions.path,
+    found by category and item text)."""
+    path = Path(config["directions"]["path"])
+    data = np.load(path)
+    if "item_probe" not in data:
+        raise ValueError(
+            f"{path} has no leave-one-out probes. Make it with probe_source "
+            "period_loo (scripts/make_choice_steering_directions.py)"
+        )
+    index = {
+        (str(c), str(t)): k
+        for k, (c, t) in enumerate(zip(data["item_category"], data["item_text"]))
+    }
+    rows = trial_rows(config, trials)
+    missing = [
+        r["item_text"] for r in rows if (r["category"], r["item_text"]) not in index
+    ]
+    if missing:
+        raise ValueError(f"{path} has no leave-one-out probe for {missing}")
+    keys = [index[(r["category"], r["item_text"])] for r in rows]
+    return np.asarray(data["item_probe"], dtype=np.float64)[keys]
+
+
 def item_token_probes(
     config, trials, steer_indices, model, tokenizer, device, period_probes, metadata
 ):
@@ -493,11 +573,7 @@ def item_token_probes(
         token_activations,
     )
 
-    used = {t["category"] for t in trials}
-    rows = [r for r in read_rows(config["rosch_csv"]) if r["category"] in used]
-    for t in trials:
-        if rows[t["target_index"]]["item_text"] != t["target"]:
-            raise ValueError("target_index does not match the rows of rosch_csv")
+    rows = trial_rows(config, trials)
     real = [k for k, t in enumerate(trials) if t["condition"] == "real"]
     acts = token_activations(
         model,
@@ -893,7 +969,7 @@ def run(config, config_path, scorer=score_trials, categories_subset=None):
         # items.csv: the probe and the first random direction only.
         item_rows = []
         for (direction, alpha), scores in sorted(scores_by_setting.items()):
-            if direction not in (PROBE, randoms[0]):
+            if direction != PROBE and direction not in randoms[:1]:
                 continue
             for i, r in enumerate(rows):
                 item_rows.append(
@@ -946,7 +1022,8 @@ def run(config, config_path, scorer=score_trials, categories_subset=None):
         # written first.
         metadata["status"] = "completed"
         write_metadata(metadata, run_dir / "metadata.json")
-        if config.get("html_name"):
+        # The page needs a random direction.
+        if config.get("html_name") and randoms:
             html_path = write_html(run_dir, run_dir / config["html_name"])
             if config.get("copy_html_to") is not None:
                 copy_dir = Path(config["copy_html_to"])

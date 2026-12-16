@@ -327,6 +327,21 @@ def test_run_end_to_end(tmp_path):
     assert null["pAlphas"][2] == pytest.approx(1 / 6, abs=1e-4)
     assert (tmp_path / "copy" / "steer.png").exists()
 
+    # No random directions: the probe only, no page.
+    config["n_random_directions"] = 0
+    config["output_dir"] = str(tmp_path / "out_probe_only")
+    config["html_name"] = "probe_only.html"
+    run_dir = run(config, config_path, scorer=fake_scorer)
+    metadata = json.loads((run_dir / "metadata.json").read_text())
+    assert metadata["status"] == "completed"
+    assert metadata["n_settings"] == 3
+    with open(run_dir / "summary.csv") as f:
+        assert {r["direction"] for r in csv.DictReader(f)} == {"probe"}
+    with open(run_dir / "items.csv") as f:
+        assert {r["direction"] for r in csv.DictReader(f)} == {"probe"}
+    assert not (run_dir / "significance.csv").exists()
+    assert not (run_dir / "probe_only.html").exists()
+
 
 def test_setting_score_arrays_match_item_scores():
     from test_choice_typicality import EXAMPLES, SWAPS, rows
@@ -749,3 +764,114 @@ def test_one_sided_rows():
     # Mean over the categories: probe 0.25, random_01 0.45.
     assert rows["mean"]["antisym_0.1"] == pytest.approx(0.25)
     assert rows["mean"]["p_antisym_0.1"] == pytest.approx(2 / 4)
+
+
+def test_make_directions_writes_period_loo_probes(tmp_path):
+    import json
+
+    from test_choice_typicality import rows
+
+    from typicality_linearity.choice_steering import loo_probe_directions
+    from typicality_linearity.choice_steering_experiment import make_directions
+
+    data = rows()
+    rng = np.random.default_rng(11)
+    x = rng.normal(size=(len(data), 8))
+    config = {
+        "model": "fake",
+        "layer": 2,
+        "target": "rating_zscore",
+        "target_sign": -1,
+        "probe_source": "period_loo",
+        "directions": {
+            "path": str(tmp_path / "d.npz"),
+            "prompt_columns": ["p"],
+            "position": "period",
+            "n_groups": 3,
+            "random_seed": 0,
+        },
+    }
+    make_directions(config, "c.yaml", activations=lambda config, metadata: (data, x))
+    saved = np.load(tmp_path / "d.npz")
+    categories = np.array([r["category"] for r in data])
+    typicality = -np.array([float(r["rating_zscore"]) for r in data])
+    assert np.allclose(
+        saved["item_probe"], loo_probe_directions(x, categories, typicality, 3)
+    )
+    assert list(saved["item_text"]) == [r["item_text"] for r in data]
+    assert list(saved["item_category"]) == list(categories)
+    summary = json.loads((tmp_path / "d.json").read_text())
+    assert set(summary["item_probe_cosine_with_category_probe"]) == {"toy", "bird"}
+
+
+@pytest.mark.parametrize("position", ["last_context", "target_last"])
+def test_score_trials_with_period_loo_probes(tmp_path, monkeypatch, position):
+    """Each trial is steered with the leave-one-out probe of its target,
+    found by category and item text, at either position."""
+    from test_choice_typicality import EXAMPLES, SWAPS, rows
+
+    from typicality_linearity import activations
+    from typicality_linearity.choice_steering_experiment import (
+        make_settings,
+        random_matrix,
+        random_names,
+        score_trials,
+    )
+    from typicality_linearity.choice_typicality import make_trials
+
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    monkeypatch.setattr(activations, "choose_device", lambda device: "cpu")
+    monkeypatch.setattr(activations, "load_model", lambda *a: (tokenizer, model))
+    data = rows()
+    csv_path = tmp_path / "rosch.csv"
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(data[0]))
+        writer.writeheader()
+        writer.writerows(data)
+    rng = np.random.default_rng(12)
+    item_probe = rng.normal(size=(len(data), 32))
+    item_probe /= np.linalg.norm(item_probe, axis=1, keepdims=True)
+    # The file is in another order than rosch_csv: the probes are found by
+    # category and item text.
+    order = rng.permutation(len(data))
+    path = tmp_path / "d.npz"
+    np.savez(
+        path,
+        categories=np.array(["toy", "bird"]),
+        probe=rng.normal(size=(2, 32)),
+        layer=2,
+        item_probe=item_probe[order],
+        item_category=np.array([data[i]["category"] for i in order]),
+        item_text=np.array([data[i]["item_text"] for i in order]),
+    )
+    config = {
+        "model": "fake",
+        "device": "cpu",
+        "dtype": "float32",
+        "prefix_token": None,
+        "layer": 2,
+        "rosch_csv": str(csv_path),
+        "directions": {"path": str(path), "random_seed": 0},
+        "n_random_directions": 0,
+        "row_batch_size": 6,
+        "steer_position": position,
+        "probe_source": "period_loo",
+    }
+    all_trials = make_trials(data, EXAMPLES, SWAPS, "wugawrar", "question")
+    trials = all_trials[:4] + [t for t in all_trials if t["category"] == "bird"][:4]
+    settings = make_settings([-0.3, 0.0, 0.3], random_names(config))
+    log_p, _ = score_trials(config, trials, settings, {})
+
+    assert random_matrix(config, 32).shape == (0, 32)
+    assert len(settings) == 3
+    for k, t in enumerate(trials):
+        steer = t["target_end"] - 1 if position == "target_last" else None
+        for s, (name, alpha) in enumerate(settings):
+            direction = item_probe[t["target_index"]]
+            for c, item in enumerate((t["target"], t["anchor"])):
+                ids = tokenizer.encode(t["context"] + " " + item)
+                expected = full_pass_log_p(
+                    model, ids, len(t["context"]), 2, direction, alpha, steer=steer
+                )
+                assert log_p[k, s, c] == pytest.approx(expected, abs=1e-4)

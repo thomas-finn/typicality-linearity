@@ -1,0 +1,86 @@
+# choice-steering-item-fixed: layer 10, steered at target item (last token).
+# The three configs of this experiment differ only in layer. Sanity check:
+# the probe only, no random directions. The probe: for each target item,
+# the period probe of its category fitted WITHOUT the target item
+# (probe_source period_loo).
+experiment: choice-steering-item-fixed-l10-target-last-qwen2-5-1-5B
+title: "Steering the target item (last token) in the few-shot typicality choice at layer 10 along the leave-one-out period probe of the target, sanity check without random directions: Qwen2.5-1.5B"
+model: Qwen/Qwen2.5-1.5B
+# The 565 rated Rosch items (see ../choice/config.yaml).
+rosch_csv: data/processed/rosch/rosch_prompts.csv
+# "question": "Question: Which is a better example of CATEGORY, the A or
+# the B?\nAnswer: The A." (see choice_typicality.py).
+prompt_format: question
+# The three solved examples, in this order. The answers are first, second,
+# first.
+examples:
+  - {category: fruit, first: orange, second: tomato, answer: orange}
+  - {category: weapon, first: stick, second: gun, answer: gun}
+  - {category: vegetable, first: pea, second: kale, answer: pea}
+# When the test category is the category of an example, that example is
+# replaced (in the same place) by its swap.
+swap_examples:
+  fruit: {category: bird, first: robin, second: penguin, answer: robin}
+  weapon: {category: clothing, first: necklace, second: shirt, answer: shirt}
+  vegetable: {category: vehicle, first: truck, second: wheelbarrow, answer: truck}
+nonce_category: wugawrar
+# Steering: h <- h + alpha * ||h|| * u at hidden_states[layer], at
+# the last token of the target item in the last
+# question (as ../choice-steering-item/; " engine" for "fire engine"). The nonce trials are steered in the same way, with the probe
+# of the target.
+steer_position: target_last
+# u: the difference of means (most typical third minus least typical third,
+# directions.n_groups) of the OTHER items of the target's category, on the
+# mean raw activation of each item over the 15 training prompts at the
+# period token (as ../eval_prompts/ and ../choice-steering/, but leave one
+# out), unit norm. Made from the activation cache (no model) by
+# scripts/make_choice_steering_directions.py and saved in directions.path
+# (item_probe).
+probe_source: period_loo
+layer: 10
+# 9 values from -0.3 to 0.3, equal steps of 0.075 (fraction of ||h||).
+alphas: [-0.3, -0.225, -0.15, -0.075, 0.0, 0.075, 0.15, 0.225, 0.3]
+directions:
+  path: outputs/choice-steering-item-fixed/directions/qwen2-5-1-5B_L10_period_loo.npz
+  prompts_csv: data/processed/rosch/rosch_prompts.csv
+  prompt_columns:
+    - rosch_example
+    - rosch_neg
+    - rosch_simple
+    - rosch_fav
+    - rosch_story_1
+    - rosch_story_2
+    - rosch_story_neg
+    - rosch_typ_frame_1
+    - rosch_typ_frame_2
+    - rosch_typ_frame_3
+    - rosch_hedge_1
+    - rosch_hedge_2
+    - rosch_hedge_3
+    - rosch_cat_first_1
+    - rosch_cat_first_2
+  layers: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+  position: period
+  n_groups: 3
+  batch_size: 16
+  activation_cache_dir: outputs/activation_cache_full
+  # Seed of the random direction in directions.npz (not used: no random
+  # directions are steered).
+  random_seed: 0
+# No random directions: only the probe at the 9 alphas (18 rows per
+# context, in one forward pass).
+n_random_directions: 0
+# TF32 matrix products on the GPU (as the earlier runs). No effect on MPS.
+allow_tf32: true
+ambiguity: [include, exclude_core]
+metrics: [spearman, pearson, slope, mean]
+target: rating_zscore
+target_sign: -1
+device: auto
+dtype: float32
+prefix_token: "<|endoftext|>"
+seed: 0
+output_dir: outputs/choice-steering-item-fixed/qwen2-5-1-5B/L10_target_last
+png_name: choice_steering_item_fixed_L10_target_last.png
+copy_png_to: experiments/full_sweep_1_5/choice-steering-item-fixed/images
+# No page: the page needs a random direction.
