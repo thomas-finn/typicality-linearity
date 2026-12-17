@@ -457,6 +457,8 @@ function init() {
   document.getElementById("layer").textContent = DATA.layer;
   document.getElementById("steer-text").textContent = DATA.steerPosition === "target_last"
     ? "the last token of the target item in the question (for example \\u201cchair\\u201d in \\u201c\\u2026the chair or the television?\\u201d)"
+    : DATA.steerPosition === "target_all"
+    ? "all tokens of the target item in the question (for example \\u201cfire\\u201d and \\u201cengine\\u201d in \\u201c\\u2026the fire engine or the bicycle?\\u201d)"
     : "the last context token (\\u201cThe\\u201d)";
   document.getElementById("run-id").textContent = DATA.runId;
   document.getElementById("example-prompt").textContent = DATA.examplePrompt;

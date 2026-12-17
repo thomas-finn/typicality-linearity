@@ -39,19 +39,21 @@ def tiny_model():
 
 def full_pass_log_p(model, ids, n_context, layer, direction, alpha, steer=None):
     """log p of ids[n_context:], with h <- h + alpha ||h|| u at index steer
-    (default n_context - 1) of hidden_states[layer], in one full forward
-    pass."""
+    (an int or a list of ints; default n_context - 1) of
+    hidden_states[layer], in one full forward pass."""
     import torch
 
     u = torch.tensor(direction, dtype=torch.float32)
     if steer is None:
         steer = n_context - 1
+    steered = [steer] if isinstance(steer, int) else list(steer)
 
     def hook(module, inputs, output):
         hidden = output[0] if isinstance(output, tuple) else output
         hidden = hidden.clone()
-        h = hidden[0, steer]
-        hidden[0, steer] = h + alpha * h.norm() * u
+        for position in steered:
+            h = hidden[0, position]
+            hidden[0, position] = h + alpha * h.norm() * u
         if isinstance(output, tuple):
             return (hidden, *output[1:])
         return hidden
@@ -320,6 +322,19 @@ def test_run_end_to_end(tmp_path):
     assert float(by_alpha[0.5]["p"]) == pytest.approx(1 / 6)
     assert float(by_alpha[0.5]["p_alphas"]) == pytest.approx(1 / 6)
     assert by_alpha[0.0]["p"] == "nan"
+    # The random vectors are saved: the same as random_matrix.
+    from typicality_linearity.choice_steering_experiment import random_matrix
+
+    saved = np.load(run_dir / "random_directions.npz")
+    assert saved["name"].tolist() == [f"random_{k:02d}" for k in range(5)]
+    assert saved["seed"].tolist() == [0, 1, 2, 3, 4]
+    assert np.allclose(saved["vector"], random_matrix(config, 8))
+    # One-sided test of the mean score: the probe raises the score at
+    # alpha 0.5 more than all 5 random directions (which do not change it).
+    with open(run_dir / "one_sided.csv") as f:
+        one_sided = {r["scope"]: r for r in csv.DictReader(f)}
+    assert set(one_sided) == {"mean", "toy", "bird"}
+    assert float(one_sided["mean"]["p_+0.5"]) == pytest.approx(1 / 6)
     data = build_page_data(run_dir)
     assert data["nRandom"] == 5
     assert data["randomName"] == "random_00"
@@ -340,6 +355,8 @@ def test_run_end_to_end(tmp_path):
     with open(run_dir / "items.csv") as f:
         assert {r["direction"] for r in csv.DictReader(f)} == {"probe"}
     assert not (run_dir / "significance.csv").exists()
+    assert not (run_dir / "one_sided.csv").exists()
+    assert not (run_dir / "random_directions.npz").exists()
     assert not (run_dir / "probe_only.html").exists()
 
 
@@ -489,6 +506,78 @@ def test_steering_an_earlier_token_matches_a_full_forward_pass():
                 )
                 assert log_p[0, s, c] == pytest.approx(expected, abs=1e-4)
     assert not np.allclose(log_p[0, 0], log_p[0, 1])
+
+
+def test_steered_log_probs_steer_several_tokens():
+    """n_steered: the tokens from steer_index to steer_index + n_steered - 1
+    are steered, each with its own norm."""
+    model = tiny_model()
+    tokenizer = CharTokenizer()
+    directions = np.stack([random_direction(32, seed=1), random_direction(32, seed=2)])
+    settings = [(0, 0.0), (0, 0.5), (1, -0.25)]
+    context = "the cat or the dog?"
+    job = {
+        "context": context,
+        "continuations": [" ab", " c"],
+        "settings": settings,
+        "steer_index": 4,
+        "n_steered": 3,
+    }
+    for row_batch_size in (None, 4):
+        log_p, _ = steered_log_probs(
+            model,
+            tokenizer,
+            [job],
+            directions,
+            2,
+            "cpu",
+            201,
+            row_batch_size=row_batch_size,
+        )
+        for s, (index, alpha) in enumerate(settings):
+            for c, continuation in enumerate(job["continuations"]):
+                ids = [201] + tokenizer.encode(context + continuation)
+                expected = full_pass_log_p(
+                    model,
+                    ids,
+                    1 + len(context),
+                    2,
+                    directions[index],
+                    alpha,
+                    steer=[5, 6, 7],
+                )
+                assert log_p[0, s, c] == pytest.approx(expected, abs=1e-4)
+    with pytest.raises(ValueError, match="n_steered"):
+        steered_log_probs(
+            model,
+            tokenizer,
+            [dict(job, n_steered=len(context) - 3)],
+            directions,
+            2,
+            "cpu",
+            201,
+        )
+
+
+def test_first_token_index():
+    from typicality_linearity.choice_steering import first_token_index
+
+    tokenizer = CharTokenizer()
+    context = "the cat or the dog?"
+    assert first_token_index(tokenizer, context, context.index("cat")) == 4
+
+    class WordTokenizer:
+        """Qwen-like: a word and the space before it are one token."""
+
+        def encode(self, text, add_special_tokens=False):
+            import re
+
+            return re.findall(r" ?[^ ]+| ", text)
+
+    context = "the fire engine or the cat?"
+    start = context.index("fire")
+    first = first_token_index(WordTokenizer(), context, start)
+    assert WordTokenizer().encode(context)[first] == " fire"
 
 
 def test_steer_token_index():
@@ -804,7 +893,7 @@ def test_make_directions_writes_period_loo_probes(tmp_path):
     assert set(summary["item_probe_cosine_with_category_probe"]) == {"toy", "bird"}
 
 
-@pytest.mark.parametrize("position", ["last_context", "target_last"])
+@pytest.mark.parametrize("position", ["last_context", "target_last", "target_all"])
 def test_score_trials_with_period_loo_probes(tmp_path, monkeypatch, position):
     """Each trial is steered with the leave-one-out probe of its target,
     found by category and item text, at either position."""
@@ -861,12 +950,21 @@ def test_score_trials_with_period_loo_probes(tmp_path, monkeypatch, position):
     all_trials = make_trials(data, EXAMPLES, SWAPS, "wugawrar", "question")
     trials = all_trials[:4] + [t for t in all_trials if t["category"] == "bird"][:4]
     settings = make_settings([-0.3, 0.0, 0.3], random_names(config))
-    log_p, _ = score_trials(config, trials, settings, {})
+    metadata = {}
+    log_p, _ = score_trials(config, trials, settings, metadata)
 
     assert random_matrix(config, 32).shape == (0, 32)
     assert len(settings) == 3
+    if position == "target_all":
+        examples = list(metadata["steered_token_examples"].values())
+        assert all(len(e) >= 1 for e in examples)
+        assert sum(metadata["n_steered_tokens"].values()) == len(trials)
     for k, t in enumerate(trials):
         steer = t["target_end"] - 1 if position == "target_last" else None
+        if position == "target_all":
+            # Character tokens: one token per character of the target.
+            steer = list(range(t["target_end"] - len(t["target"]), t["target_end"]))
+            assert "".join(t["context"][i] for i in steer) == t["target"]
         for s, (name, alpha) in enumerate(settings):
             direction = item_probe[t["target_index"]]
             for c, item in enumerate((t["target"], t["anchor"])):

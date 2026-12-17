@@ -9,14 +9,16 @@ vector of the probe, so a positive alpha moves towards the typical items.
 Steering: at layer L, which is hidden_states[L] (the output of decoder block
 L - 1), at one token of the context: by default the last context token (the
 "The" or "the" before the item), or another token (steer_index), for
-example the last token of the target item in the question:
+example the last token of the target item in the question. Optional
+"n_steered" (default 1): the steered token and the n_steered - 1 tokens
+after it, for example all tokens of the target item. At each steered token:
 
     h <- h + alpha * ||h|| * u
 
 ||h|| is the norm of h at that token before the vector is added (as in
 generation_steering.py).
 
-Only one token is steered, so the tokens before it do not change with the
+The tokens before the first steered token do not change with the
 setting. Each context is run once up to that token (with the KV cache), and
 then the steered token, the rest of the context and the item tokens are run
 once for each setting and continuation, in one batch.
@@ -117,17 +119,20 @@ def random_direction(d_model, seed):
 
 class LastTokenSteeringHook:
     """Forward hook on a decoder block. When active, adds
-    alpha_r * ||h_r|| * u_r to position 0 of each row r of the hidden states.
+    alpha_r * ||h_rt|| * u_r to positions t = 0 .. n_positions - 1 of each
+    row r of the hidden states (||h_rt||: the norm at that position).
     """
 
     def __init__(self):
         self.alphas = None
         self.directions = None
+        self.n_positions = 1
 
-    def set(self, alphas, directions):
+    def set(self, alphas, directions, n_positions=1):
         """alphas: tensor (rows,). directions: tensor (rows, d)."""
         self.alphas = alphas
         self.directions = directions
+        self.n_positions = int(n_positions)
 
     def clear(self):
         self.alphas = None
@@ -139,12 +144,15 @@ class LastTokenSteeringHook:
         hidden = output[0] if isinstance(output, tuple) else output
         if hidden.shape[0] != self.alphas.shape[0]:
             raise ValueError("The steering rows do not match the batch")
-        first = hidden[:, 0]
-        norms = first.norm(dim=-1, keepdim=True)
-        added = self.alphas.to(hidden.dtype)[:, None] * norms
-        added = added * self.directions.to(hidden.dtype)
+        n = self.n_positions
+        if not 1 <= n <= hidden.shape[1]:
+            raise ValueError(f"Cannot steer {n} positions of {hidden.shape[1]}")
+        steered = hidden[:, :n]
+        norms = steered.norm(dim=-1, keepdim=True)
+        added = self.alphas.to(hidden.dtype)[:, None, None] * norms
+        added = added * self.directions.to(hidden.dtype)[:, None, :]
         hidden = hidden.clone()
-        hidden[:, 0] = first + added
+        hidden[:, :n] = steered + added
         if isinstance(output, tuple):
             return (hidden, *output[1:])
         return hidden
@@ -170,6 +178,19 @@ def steer_token_index(tokenizer, context, end):
     if not head or full[: len(head)] != head:
         raise ValueError(
             f"The tokens of {context[:end]!r} are not the first tokens of the context"
+        )
+    return len(head) - 1
+
+
+def first_token_index(tokenizer, context, start):
+    """Return the index (in the tokens of context) of the token that holds
+    the character context[start]. That token can also hold characters
+    before it (Qwen: the space before a word)."""
+    head = tokenizer.encode(context[: start + 1], add_special_tokens=False)
+    full = tokenizer.encode(context, add_special_tokens=False)
+    if not head or full[: len(head) - 1] != head[:-1]:
+        raise ValueError(
+            f"The tokens of {context[:start]!r} are not the first tokens of the context"
         )
     return len(head) - 1
 
@@ -218,8 +239,9 @@ def steered_log_probs(
 
     jobs: list of {"context": str, "continuations": [str, ...],
     "settings": [(direction index, alpha), ...]}, and optional "steer_index"
-    (the index of the steered token in the tokens of the context; default
-    the last). The direction index is a row of directions (n_directions, d),
+    (the index of the first steered token in the tokens of the context;
+    default the last) and "n_steered" (the number of steered tokens from
+    steer_index; default 1). The direction index is a row of directions (n_directions, d),
     unit vectors. All jobs must have the same numbers of continuations and
     settings.
 
@@ -268,6 +290,11 @@ def steered_log_probs(
                 steer = job.get("steer_index", len(context_ids) - 1)
                 if not 0 <= steer < len(context_ids):
                     raise ValueError(f"steer_index {steer} is not in the context")
+                n_steered = job.get("n_steered", 1)
+                if not 1 <= n_steered <= len(context_ids) - steer:
+                    raise ValueError(
+                        f"n_steered {n_steered} from {steer} is not in the context"
+                    )
                 start_ids = prefix + context_ids[:steer]
                 if not start_ids:
                     raise ValueError("Nothing before the steered token to cache")
@@ -304,6 +331,7 @@ def steered_log_probs(
                             alphas[first:last], dtype=torch.float32, device=device
                         ),
                         direction_matrix[index],
+                        n_steered,
                     )
                     hidden = decoder(
                         input_ids=torch.as_tensor(ids[first:last], device=device),

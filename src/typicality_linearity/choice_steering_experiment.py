@@ -21,7 +21,9 @@ Two steps:
 
 Optional keys: `steer_position` ("last_context", the default: the last
 context token; "target_last": the last token of the target item in the last
-choice of the context, also in the nonce trials), `probe_source`
+choice of the context, also in the nonce trials; "target_all": all tokens
+of the target item in the last choice of the context, each with its own
+||h||), `probe_source`
 ("period", the default: the probes of directions.path; "item_token_loo":
 for each target item, a probe fitted at the steered token, leave one out,
 see item_token_probes; needs steer_position target_last; "period_loo": for
@@ -68,6 +70,10 @@ Outputs go in `<output_dir>/<run_id>/`:
   score kind, metric, scope (a category or "mean") and alpha, with the probe
   value, the baseline (alpha 0), quantiles of the random directions, and p
   and p_alphas (see null_values)
+- one_sided.csv (2 or more random directions): one-sided tests of the mean
+  score (the prediction: it rises with alpha), see one_sided_rows
+- random_directions.npz (1 or more random directions): name, seed and
+  vector of each random direction
 - <png_name>: the mean over the categories of the score against alpha (see
   choice_steering_plot.py)
 - <html_name> (optional key): the page with the effect in each category (see
@@ -87,6 +93,7 @@ import yaml
 
 from typicality_linearity.choice_steering import (
     category_directions,
+    first_token_index,
     loo_probe_directions,
     probe_direction,
     random_direction,
@@ -153,7 +160,8 @@ DIRECTION_KEYS = (
 METRIC_NAMES = ("spearman", "pearson", "slope", "mean")
 LAST_CONTEXT = "last_context"
 TARGET_LAST = "target_last"
-STEER_POSITIONS = (LAST_CONTEXT, TARGET_LAST)
+TARGET_ALL = "target_all"
+STEER_POSITIONS = (LAST_CONTEXT, TARGET_LAST, TARGET_ALL)
 PERIOD = "period"
 ITEM_TOKEN_LOO = "item_token_loo"
 PERIOD_LOO = "period_loo"
@@ -161,6 +169,7 @@ PROBE_SOURCES = (PERIOD, ITEM_TOKEN_LOO, PERIOD_LOO)
 STEER_TEXT = {
     LAST_CONTEXT: "the last context token",
     TARGET_LAST: "the last token of the target item",
+    TARGET_ALL: "all tokens of the target item",
 }
 SCORE_KINDS = ("score", "real", "nonce")
 PROBE = "probe"
@@ -416,6 +425,20 @@ def random_matrix(config, d_model):
     )
 
 
+def save_random_directions(config, randoms, path):
+    """Write the random unit directions of the run to path (npz): name,
+    seed and vector (n_random, d_model). d_model is the size of the probes
+    in directions.path."""
+    d_model = np.load(config["directions"]["path"])["probe"].shape[1]
+    seed = config["directions"]["random_seed"]
+    np.savez_compressed(
+        path,
+        name=np.array(randoms),
+        seed=np.array([seed + k for k in range(len(randoms))]),
+        vector=random_matrix(config, d_model).astype(np.float32),
+    )
+
+
 def is_random(direction):
     return direction.startswith(RANDOM)
 
@@ -458,9 +481,15 @@ def score_trials(config, trials, settings, metadata):
     metadata["allow_tf32"] = bool(config.get("allow_tf32", False))
     tokenizer, model = load_model(config["model"], device, config["dtype"])
     steer_indices = None
-    if steer_position(config) == TARGET_LAST:
+    if steer_position(config) in (TARGET_LAST, TARGET_ALL):
         steer_indices = [
             steer_token_index(tokenizer, t["context"], t["target_end"]) for t in trials
+        ]
+    first_indices = None
+    if steer_position(config) == TARGET_ALL:
+        first_indices = [
+            target_first_index(tokenizer, t, last)
+            for t, last in zip(trials, steer_indices)
         ]
     # Rows of directions: the probes, then the random directions. With the
     # period probes, one row per category; with item_token_loo and
@@ -501,7 +530,22 @@ def score_trials(config, trials, settings, metadata):
                 steered_tokens[key] = tokenizer.decode(
                     ids[job["steer_index"] - 2 : job["steer_index"] + 1]
                 )
+        if steer_position(config) == TARGET_ALL:
+            job["steer_index"] = first_indices[k]
+            job["n_steered"] = steer_indices[k] - first_indices[k] + 1
+            key = f"{trial['category']} {trial['condition']} {trial['order']}"
+            if key not in steered_tokens:
+                ids = tokenizer.encode(trial["context"], add_special_tokens=False)
+                steered_tokens[key] = [
+                    tokenizer.decode([i])
+                    for i in ids[first_indices[k] : steer_indices[k] + 1]
+                ]
         jobs.append(job)
+    if steer_position(config) == TARGET_ALL:
+        counts = np.array([job["n_steered"] for job in jobs])
+        metadata["n_steered_tokens"] = {
+            str(n): int((counts == n).sum()) for n in np.unique(counts)
+        }
     metadata["steer_position"] = steer_position(config)
     metadata["steered_token_examples"] = steered_tokens
     return steered_log_probs(
@@ -514,6 +558,19 @@ def score_trials(config, trials, settings, metadata):
         prefix_token_id(tokenizer, config["prefix_token"]),
         row_batch_size=config.get("row_batch_size"),
     )
+
+
+def target_first_index(tokenizer, trial, last_index):
+    """The index of the first token of the target item in the last choice
+    of the context (the token that holds its first character). last_index:
+    the index of its last token."""
+    start = trial["target_end"] - len(trial["target"])
+    if trial["context"][start : trial["target_end"]] != trial["target"]:
+        raise ValueError(f"The target {trial['target']!r} is not at target_end")
+    first = first_token_index(tokenizer, trial["context"], start)
+    if first > last_index:
+        raise ValueError(f"No tokens of the target {trial['target']!r}")
+    return first
 
 
 def trial_rows(config, trials):
@@ -998,11 +1055,22 @@ def run(config, config_path, scorer=score_trials, categories_subset=None):
             list(config["metrics"]),
         )
         write_csv(summary, list(summary[0]), run_dir / "summary.csv")
+        if randoms:
+            save_random_directions(config, randoms, run_dir / "random_directions.npz")
         significance = None
         if len(randoms) > 1:
             alphas = sorted(float(a) for a in config["alphas"])
             significance = significance_rows(summary, alphas, category_names)
             write_csv(significance, list(significance[0]), run_dir / "significance.csv")
+            one_sided = one_sided_rows(
+                {
+                    "direction": [d for d, _ in scores_by_setting],
+                    "alpha": [a for _, a in scores_by_setting],
+                    "score": np.stack([s["score"] for s in scores_by_setting.values()]),
+                },
+                categories,
+            )
+            write_csv(one_sided, list(one_sided[0]), run_dir / "one_sided.csv")
 
         png_path = save_alpha_figure(
             summary,
