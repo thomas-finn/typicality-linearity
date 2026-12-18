@@ -1,8 +1,8 @@
-# Steering all tokens of the target item along the leave-one-out period probe, with a null region of 50 random directions, layers 11, 15 and 22: Qwen2.5-1.5B
+# Steering all tokens of the target item along the leave-one-out period probe, with a null region of 50 random directions, layers 10, 11, 12, 15 and 22: Qwen2.5-1.5B
 
 ## Question
 
-`../choice-steering-item-fixed/` steered the last token of the target item along the leave-one-out period probe of its category, with no random directions (sanity check). Here all tokens of the target item are steered. Does this change the choice of the target more than a random direction of the same size? At which of layers 11, 15 and 22?
+`../choice-steering-item-fixed/` steered the last token of the target item along the leave-one-out period probe of its category, with no random directions (sanity check). Here all tokens of the target item are steered. Does this change the choice of the target more than a random direction of the same size? At which of layers 10, 11, 12, 15 and 22?
 
 ## Dataset
 
@@ -10,7 +10,7 @@ The same as `../choice-steering-item-fixed/`: the 565 rated Rosch items in 10 ca
 
 ## Configuration
 
-One config per layer, `config_L<layer>.yaml` (layers 11, 15, 22). They differ only in `layer`. Each one is the same as `../choice-steering-item-fixed/config_L<layer>_target_last.yaml`, with these changes:
+One config per layer, `config_L<layer>.yaml` (layers 10, 11, 12, 15, 22). Layers 10 and 12 were added after the first three configs. They differ only in `layer`. Each one is the same as `../choice-steering-item-fixed/config_L<layer>_target_last.yaml`, with these changes:
 
 - `steer_position: target_all`: each token of the target item in the last question is steered, h_t ← h_t + α·‖h_t‖·u, with the norm of each token (" fire" and " engine" for "fire engine"). The nonce trials are steered in the same way. Checked with the Qwen tokenizer on all 6,660 trials: the steered tokens decode to the target item in all trials. Tokens per target: 1 (3,724 trials, 56%; the same as `target_last`), 2 (2,144), 3 (736), 4 (44), 5 (12).
 - `n_random_directions: 50`: random unit directions with seeds 0 to 49 (`directions.random_seed + k`), the same for all items, at each α that is not 0. At α = 0 all directions are the same.
@@ -33,7 +33,7 @@ Code: `steer_position: target_all` (`target_first_index` in `src/typicality_line
 
 ## Command
 
-1. Directions: on Drive already if `../choice-steering-item-fixed/` ran on Colab. If not, copy the `.npz` and `.json` of layers 11, 15 and 22 to `MyDrive/typicality-linearity/outputs/choice-steering-item-fixed/directions/`.
+1. Directions: on Drive already if `../choice-steering-item-fixed/` ran on Colab. If not, copy the `.npz` and `.json` of layers 10, 11, 12, 15 and 22 to `MyDrive/typicality-linearity/outputs/choice-steering-item-fixed/directions/`.
 
 2. On Colab (a GPU with 15 GB or more). Push the branch with this code, clone or pull it to `/content/typicality-linearity`, mount Drive, then in a `%%bash` cell (in a `!` line, IPython changes the braces):
 
@@ -41,9 +41,15 @@ Code: `steer_position: target_all` (`target_first_index` in `src/typicality_line
        cd /content/typicality-linearity
        bash scripts/colab_run_choice_steering.sh experiments/full_sweep_1_5/choice-steering-lesswrong/config_L{11,15,22}.yaml
 
+   Layers 10 and 12:
+
+       %%bash
+       cd /content/typicality-linearity
+       bash scripts/colab_run_choice_steering.sh experiments/full_sweep_1_5/choice-steering-lesswrong/config_L{10,12}.yaml
+
 Each run directory goes to `outputs/choice-steering-lesswrong/qwen2-5-1-5B/L<layer>/<run_id>/` and is copied to Drive, with the log `choice-steering-lesswrong_config_L<layer>.log`.
 
-Time estimate (not measured): `../choice-steering-item-small-steps/` (818 rows per context, Colab) took 38 min. Here the rows start at the first target token, so they are 0 to 4 tokens longer: about 40 min per layer, 2 h for the three layers. Do not run on the Mac (16 GB): 818 rows per context do not fit.
+Time estimate (not measured): `../choice-steering-item-small-steps/` (818 rows per context, Colab) took 38 min. Here the rows start at the first target token, so they are 0 to 4 tokens longer: about 40 min per layer, 2 h for the three layers (layers 11, 15, 22), 80 min for layers 10 and 12. Do not run on the Mac (16 GB): 818 rows per context do not fit.
 
 ## Result
 
